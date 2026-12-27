@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+
+# HD2 replay, capture, and patch outputs
+*.hd2r
+*.dds
+*.patch_*
+*.stream
+*.gpu_resources
+*_log.txt
+*_meta.txt
+dumps/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+*.tmp
