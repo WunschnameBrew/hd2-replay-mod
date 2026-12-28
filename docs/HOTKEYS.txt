@@ -1,0 +1,31 @@
+==============================================================================
+HD2REPLAYMOD - HOTKEY REFERENCE
+==============================================================================
+
+GLOBAL (loader\loader.lua):
+  F6               Hot-reload replay\player.lua (+ recorder.lua if loaded)
+  F12              Toggle background match recording (.hd2r) + top-down terrain
+  Shift + F12      Standalone top-down terrain capture (bare + full shots)
+
+REPLAY PLAYER (replay\player.lua):
+  F7               Play / Stop latest .hd2r (auto +500m Theater on Ship, Orig on Planet)
+  Shift + F7       Play / Stop Anchored 6m in front of your diver
+  F8               Play / Pause
+  F9               Toggle +500m Clean Space Theater + 6-DOF Free-Cam
+                   (WASD move, Space/C/Ctrl up/down, Shift 3x, RMB+Mouse or IJKL look)
+  1 - 4            Follow active Helldiver 1-4 while in Theater (W/S zoom, RMB/IJKL orbit)
+  5                Exit player follow back to Theater free-cam
+  Left / Right     Rewind -3s / Skip +3s (hold to scrub)
+  Up / Down        Speed cycle (0.25x / 0.50x / 1.00x / 2.00x)
+  F10              Toggle static map buildings/props (default ON)
+
+SETTINGS & OUTPUT DIRECTORY (%LOCALAPPDATA%\hd2dumps\):
+  replay_<timestamp>.hd2r   Recorded match telemetry + static snapshot
+  replay_<timestamp>.hd2i   Stream index built by replay\build_replay.bat
+  latest_replay.txt         Filename pointer to newest .hd2r
+  terrain_meta.txt          Top-down capture shot metadata
+  terrain_<name>_*.dds      Linear depth & gbuffer0 DDS captures
+  replay_terrain_meta.txt   Built terrain mesh bounds written by build_ingame_replay_pack.py
+  replay_unit_aliases.txt   Unit hash alias map written by build_ingame_replay_pack.py
+  loader.log / player_log.txt / terrain_capture.txt / build_replay_log.txt
+==============================================================================

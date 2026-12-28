@@ -4,14 +4,23 @@ __pycache__/
 *.pyo
 .venv/
 
+# Built patch outputs
+loader/out/
+
 # HD2 replay, capture, and patch outputs
 *.hd2r
+*.hd2i
 *.dds
+*.pkl
 *.patch_*
 *.stream
 *.gpu_resources
+*.mp4
+*.mkv
 *_log.txt
 *_meta.txt
+*_aliases.txt
+patch1_units.txt
 dumps/
 
 # OS / editor

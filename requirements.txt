@@ -1,0 +1,7 @@
+# Optional Python accelerators for replay\build_replay.bat (build_ingame_replay_pack.py).
+# Pure Python 3.10+ stdlib works without installing anything; these packages make
+# heightmap projection, texture baking, and game archive decompression much faster.
+# Install with: pip install -r requirements.txt
+numpy
+Pillow
+lz4
