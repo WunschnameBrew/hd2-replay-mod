@@ -1,3 +1,7 @@
+
+
+
+
 # HD2ReplayMod
 
 In-engine 3D match replay mod for Helldivers 2.
@@ -12,6 +16,8 @@ Record Helldivers 2 missions and play them back in 3D inside the game with a fre
 ![Ship Theater paused next to Automaton tanks](docs/screenshots/image1.jpg)
 
 ![Front-facing squad free-cam in Ship Theater](docs/screenshots/image2.jpg)
+
+https://github.com/user-attachments/assets/0bf4e812-6171-4ee5-acf0-02d15ef89c00
 
 ## AI Disclosure
 
