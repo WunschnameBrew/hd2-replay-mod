@@ -30,7 +30,9 @@ local clock = (type(os_) == 'table' and type(os_.clock) == 'function') and os_.c
 local DIVER_HASH = '4d1c334d294dfa97'
 local GAMEPLAY_CAM_HASH = '465f4895f3dc98d1'
 local S45 = 0.7071067811865476
-local MAX_FRAMES = 120
+local MAX_FRAMES = 300
+local PREP_PER_FRAME = 1500
+local SHOT_GAP_FRAMES = 4
 
 local M = {}
 
@@ -128,6 +130,12 @@ local function start_terrain_capture(opts)
     ok_shots = 0,
     done = false,
     hidden = {},
+    hide_list = {},
+    prep_done = false,
+    prep_units = nil,
+    prep_i = 1,
+    prep_meshes = 0,
+    cooldown = 0,
     is_hidden = false,
     scatter_was = nil,
     vfov = 0.96,
@@ -359,6 +367,68 @@ local function start_terrain_capture(opts)
     end)
   end
 
+  function C.step_prep()
+    if C.prep_done then return end
+    if not C.prep_units then
+      local ok_u, units = pcall(S.World.units, C.main_w)
+      if not (ok_u and type(units) == 'table') then
+        C.prep_done = true
+        return
+      end
+      C.prep_units = units
+      C.prep_i = 1
+      C.prep_meshes = 0
+    end
+    local units = C.prep_units
+    local total = #units
+    local end_i = C.prep_i + PREP_PER_FRAME - 1
+    if end_i > total then end_i = total end
+
+    local unit_api = S.Unit
+    local mesh_vis = S.Mesh and S.Mesh.visibility
+    local alive_fn = unit_api.alive
+    local nsg_fn = unit_api.num_scene_graph_items
+    local nm_fn = unit_api.num_meshes
+    local mesh_fn = unit_api.mesh
+    local box_fn = unit_api.box
+    local has_nsg = (type(nsg_fn) == 'function')
+
+    for i = C.prep_i, end_i do
+      local u = units[i]
+      if u ~= C.cam1_u and u ~= C.cam2_u and alive_fn(u) and (not has_nsg or (nsg_fn(u) or 0) >= 1) then
+        local ok_nm, nm = pcall(nm_fn, u)
+        if ok_nm and type(nm) == 'number' and nm > 0 then
+          local is_sky = false
+          local ok_bx, _, hext = pcall(box_fn, u)
+          if ok_bx and hext ~= nil then
+            local hx, hy, hz = M.read_vec3(hext)
+            if hx ~= nil and max(hx, hy, hz) >= 4000.0 then is_sky = true end
+          end
+          if not is_sky then
+            local vis = {}
+            for mi = 1, nm do
+              local m = mesh_fn(u, mi)
+              if m ~= nil and mesh_vis and mesh_vis(m) == true then
+                vis[#vis + 1] = mi
+              end
+            end
+            if #vis > 0 then
+              C.hide_list[#C.hide_list + 1] = { u = u, meshes = vis }
+              C.prep_meshes = C.prep_meshes + #vis
+            end
+          end
+        end
+      end
+    end
+
+    C.prep_i = end_i + 1
+    if C.prep_i > total then
+      C.prep_done = true
+      C.prep_units = nil
+      C.log(fmt('  [bare prep] units=%d meshes=%d', #C.hide_list, C.prep_meshes))
+    end
+  end
+
   function C.hide_scene_units()
     if C.is_hidden then return end
     C.is_hidden = true
@@ -370,58 +440,39 @@ local function start_terrain_capture(opts)
         pcall(S.ScatterSystem.set_enabled, ss, false)
       end
     end
-    local n_units, n_meshes = 0, 0
-    local ok_u, units = pcall(S.World.units, C.main_w)
-    if ok_u and type(units) == 'table' then
-      for i = 1, #units do
-        local u = units[i]
-        if u ~= C.cam1_u and u ~= C.cam2_u and M.has_nodes(u, 1) then
-          local ok_nm, nm = pcall(S.Unit.num_meshes, u)
-          if ok_nm and type(nm) == 'number' and nm > 0 then
-            local is_sky = false
-            local ok_bx, _, hext = pcall(S.Unit.box, u)
-            if ok_bx and hext ~= nil then
-              local hx, hy, hz = M.read_vec3(hext)
-              if hx ~= nil and max(hx, hy, hz) >= 4000.0 then is_sky = true end
-            end
-            if not is_sky then
-              local vis = {}
-              for mi = 1, nm do
-                local ok_m, m = pcall(S.Unit.mesh, u, mi)
-                if ok_m and m ~= nil then
-                  local ok_v, v = pcall(S.Mesh.visibility, m)
-                  if ok_v and v == true then vis[#vis + 1] = mi end
-                end
-              end
-              if #vis > 0 then
-                local hid = {}
-                for j = 1, #vis do
-                  if pcall(S.Unit.set_mesh_visibility, u, vis[j], false) then
-                    hid[#hid + 1] = vis[j]
-                  end
-                end
-                if #hid > 0 then
-                  C.hidden[#C.hidden + 1] = { u = u, meshes = hid }
-                  n_units = n_units + 1
-                  n_meshes = n_meshes + #hid
-                end
-              end
-            end
-          end
+    local unit_api = S.Unit
+    local alive_fn = unit_api.alive
+    local nsg_fn = unit_api.num_scene_graph_items
+    local set_vis_fn = unit_api.set_mesh_visibility
+    local has_nsg = (type(nsg_fn) == 'function')
+    local list = C.hide_list
+    for i = 1, #list do
+      local it = list[i]
+      local u = it.u
+      if alive_fn(u) and (not has_nsg or (nsg_fn(u) or 0) >= 1) then
+        local meshes = it.meshes
+        for j = 1, #meshes do
+          set_vis_fn(u, meshes[j], false)
         end
       end
     end
-    C.log(fmt('  [bare hide] units=%d meshes=%d scatter_was=%s',
-      n_units, n_meshes, M.safe_val(C.scatter_was)))
   end
 
   function C.restore_scene_units()
     if not C.is_hidden then return end
-    for i = 1, #C.hidden do
-      local it = C.hidden[i]
-      if M.has_nodes(it.u, 1) and it.meshes then
-        for j = 1, #it.meshes do
-          pcall(S.Unit.set_mesh_visibility, it.u, it.meshes[j], true)
+    local unit_api = S.Unit
+    local alive_fn = unit_api.alive
+    local nsg_fn = unit_api.num_scene_graph_items
+    local set_vis_fn = unit_api.set_mesh_visibility
+    local has_nsg = (type(nsg_fn) == 'function')
+    local list = C.hide_list
+    for i = 1, #list do
+      local it = list[i]
+      local u = it.u
+      if alive_fn(u) and (not has_nsg or (nsg_fn(u) or 0) >= 1) then
+        local meshes = it.meshes
+        for j = 1, #meshes do
+          set_vis_fn(u, meshes[j], true)
         end
       end
     end
@@ -430,7 +481,6 @@ local function start_terrain_capture(opts)
       if ok_ss and ss ~= nil then pcall(S.ScatterSystem.set_enabled, ss, C.scatter_was) end
     end
     C.is_hidden = false
-    C.hidden = {}
     C.scatter_was = nil
   end
 
@@ -459,9 +509,10 @@ local function start_terrain_capture(opts)
       end
     else
       C.is_hidden = false
-      C.hidden = {}
       C.scatter_was = nil
     end
+    C.hide_list = {}
+    C.prep_units = nil
     C.vp = nil
     C.se = nil
     C.cam2_u = nil
@@ -569,12 +620,18 @@ local function start_terrain_capture(opts)
       C.cleanup('cam2_dead')
       return
     end
+    if not C.prep_done then return end
+    if C.cooldown > 0 then
+      C.cooldown = C.cooldown - 1
+      return
+    end
     if C.shot_idx > #C.shots then
       C.cleanup('complete')
       return
     end
     C.capture_current_shot()
     C.shot_idx = C.shot_idx + 1
+    C.cooldown = SHOT_GAP_FRAMES
     if C.shot_idx > #C.shots then
       C.cleanup('complete')
     end
@@ -586,6 +643,9 @@ local function start_terrain_capture(opts)
     if C.frames > MAX_FRAMES then
       C.cleanup('timeout')
       return true
+    end
+    if not C.prep_done then
+      C.step_prep()
     end
     return false
   end

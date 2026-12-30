@@ -1,6 +1,6 @@
 # HD2 Stingray Lua 5.1 API Ledger
 
-Updated: 2026-12-28
+Updated: 2026-12-30
 
 Single source of truth for Stingray Lua 5.1 API behavior observed live in Helldivers 2, including verified working APIs, missing globals, and C++ crash traps.
 
@@ -25,8 +25,8 @@ Single source of truth for Stingray Lua 5.1 API behavior observed live in Helldi
 - `Unit.num_nodes`, `Unit.num_actors` - `MISSING` (use `Unit.alive` + `Unit.num_scene_graph_items`)
 - `Level.name` - `MISSING`
 - `Level.object_set_names` - `FAILS` (deprecated error; use `LevelResource.object_set_names`)
-- `Light.enabled` - `MISSING` (`Light.set_enabled` exists, untested)
-- `Light.set_local_position` / `Light.set_color` on Ship lights - `CRASHES` C++
+- `Light.enabled` - `MISSING` (`Light.set_enabled` works)
+- `Light.set_local_position` / `Light.set_color` / `Light.set_box_min` on Ship lights - `CRASHES` C++
 - `Unit.has_terrain(u)` (1-arg) - `CRASHES` (`cpp_terrain_trace.txt`: `> unit_has_terrain`; expects 2nd arg like `Unit.has_mesh(u, name)`; use `Unit.num_terrains(u)` instead)
 - `ScatterSystem.offset_with_terrain(ss, Vector3)` - `CRASHES` (`cpp_terrain_trace.txt`: `> ss_v3_z0`; NOT a point height query)
 - `tostring(Renderer.resource(...))` on raw RT lightuserdata - `CRASHES` (`cpp_terrain_trace.txt`: `< rt_gbuffer_depth`; `Renderer.resource("gbuffer_depth")` returned cleanly, then `tostring()` on the returned pointer crashed C++; compare handles with `rawequal` / table keys only)
@@ -94,6 +94,14 @@ Single source of truth for Stingray Lua 5.1 API behavior observed live in Helldi
 | `World.create_shading_environment` | `WORKS` | `create_shading_environment(main_w)` (1-arg) returned non-nil userdata (`offscreen_cam_probe.txt`) |
 | `World.destroy_shading_environment` | `WORKS` | Cleanly destroyed `se` (`offscreen_cam_probe.txt`) |
 | `ShadingEnvironment.apply` | `WORKS` | `ShadingEnvironment.apply(se)` returned `ok=true r1=nil` (`cam2_freecam.txt`, Shot B); not required to avoid exploded triangles when `render_world` is inside `on_render()`. |
+| `ShadingEnvironment.scalar` / `vector3` | `WORKS` | Verified global keys `sun_color`, `sun_direction`, `exposure`, and `fog_enabled` on `World.create_shading_environment(w)`; `set_vector3`/`set_scalar` run cleanly. |
+| `World.set_shading_environment` | `CRASHES` | 2-arg `World.set_shading_environment(w, se)` crashes C++ live; use `Application.render_world(w, cam, vp, se)` inside `on_render()` instead. |
+| `ShadingEnvironment.material` | `CRASHES` | 1-arg `ShadingEnvironment.material(se)` crashed C++ live. |
+| `ShadingEnvironmentBlendComponent.instances` | `CRASHES` | Calling `ShadingEnvironmentBlendComponent.instances(w)` with `World*` crashed C++ live. |
+| `World.link_unit` / `World.unlink_unit` | `WORKS` | Links `child` to `parent` natively (`World.link_unit(w, ah, 1, h, 1)`). Child node 1 moves in parent-local space afterward; unlink before `World.destroy_unit`. |
+| `World.animation_event_stream_get` | `WORKS` | Returns cleanly (`0` on Ship; planet combat untested). |
+| `World.create_particles` / `link_particles` / `move_particles` / `destroy_particles` / `set_particles_variable` | `WORKS (CAVEAT)` | All 5 functions present and `Application.can_get('particles', id64)` works cleanly. |
+| `World.replay` | `WORKS (CAVEAT)` | Calls cleanly without crashing; returns `nil` on normal `main_world()`. |
 | `World.create_screen_gui` | `WORKS` | `'immediate'` mode used by toast banners |
 | `World.destroy_gui` | `WORKS` | Verified across scripts |
 | `World.create_line_object` | `WORKS` | Works for 3D debug lines |
@@ -130,8 +138,11 @@ Single source of truth for Stingray Lua 5.1 API behavior observed live in Helldi
 | `Unit.set_local_rotation` | `WORKS` | Used for Theater camera + 3D replay bones/roots |
 | `Unit.teleport_local_position` | `WORKS` | Verified live on diver `4d1c334d294dfa97` (`player_log.txt`: `root_teleport pos=true`) |
 | `Unit.teleport_local_rotation` | `WORKS` | Verified live on diver `4d1c334d294dfa97` (`player_log.txt`: `root_teleport rot=true`) |
+| `Unit.copy_scene_graph_local_from` | `WORKS (CAVEAT)` | Copies transforms by raw 1-based node index, NOT bone name. Safe only between identical unit rigs; corrupts unrecorded/mismatched nodes (e.g. cape cloth nodes `42`/`48..50`) across different attachment rigs. |
 | `Unit.box` | `WORKS` | Returns `(pose Matrix4x4, half_extents Vector3)` |
 | `Unit.num_scene_graph_items` | `WORKS` | Safe replacement for missing `Unit.num_nodes` |
+| `Unit.is_child` | `WORKS (CAVEAT)` | Calls cleanly without crashing, but returns `nil` on `World.link_unit`-linked units; intra-unit scene graph helper, not a cross-unit parent getter |
+| `Unit.scene_graph_link` | `WORKS (CAVEAT)` | Calls cleanly without crashing, but returns `nil` on 1-arg and 2-arg calls on `World.link_unit`-linked units; intra-unit scene graph helper, not a cross-unit getter |
 | `Unit.num_meshes` | `WORKS` | Used across `recorder.lua`, `player.lua` |
 | `Unit.mesh` | `WORKS` | Returns `Mesh` handle (`1..num_meshes`) |
 | `Unit.set_unit_visibility` | `WORKS` | Verified in Theater hide/restore and invisible drop-probes |
@@ -193,7 +204,12 @@ Single source of truth for Stingray Lua 5.1 API behavior observed live in Helldi
 | `Material.id64` | `WORKS` | Returned `IdString64` (`ship_gpu_test.txt`) |
 | `Light.set_local_position` | `CRASHES` | Native C++ crash when called on Ship lights |
 | `Light.set_color` | `CRASHES` | Native C++ crash when called on Ship lights |
-| `Light.set_enabled` | `UNTESTED` | Present in `stingray_api_live.txt` |
+| `Light.set_box_min` | `CRASHES` | Native C++ crash on live Ship box light `6906ba0515f518d7` (`player_log.txt`: `> box_light_setup`) |
+| `Light.set_intensity` | `WORKS` | Verified `ok=true` on Ship directional sun light `6c86c7947576caf8` and spawned omni canopy `74915d42174457c4` (`150K..10M+`) |
+| `Light.baked` / `node` / `set_enabled` / `set_cull_distance` / `set_fade_distance` | `WORKS` | Verified `ok=true` (`baked=false`, `node=1`) on `core/units/light_source`; `fade_distance` and `cull_distance` must be positive on omni lights (`0,0` culls at `0m`) |
+| `Light.set_falloff_start` | `WORKS (CAVEAT)` | Sets effective radius on HD2 omni lights; `0` turns omni light off |
+| `Light.set_falloff_end` | `WORKS (CAVEAT)` | Calls cleanly, but `Light.falloff_end` always reads back `0` on omni lights |
+| `Light.set_type` | `WORKS (CAVEAT)` | `Light.set_type(l, 'directional')` succeeds and reads back `'directional'`, but HD2 ignores spawned directional lights (zero visible illumination) |
 | `Light.enabled` | `MISSING` | Absent from `stingray_api_live.txt` |
 | `LineObject.reset` | `WORKS` | Verified live |
 | `LineObject.add_line` | `WORKS` | Verified live |
@@ -221,6 +237,7 @@ Single source of truth for Stingray Lua 5.1 API behavior observed live in Helldi
 | API | Status | Notes / Evidence |
 |---|---|---|
 | `IdString64.from_hex` | `WORKS` | Used across `recorder.lua` and `player.lua` |
+| `IdString64.to_hex` | `WORKS` | Returns 16-char hex string; preferred equality check for `IdString64` (`Material.id64`), since Lua `==` and `IdString64.equal` fail to match reliably |
 | `Matrix4x4.translation` | `WORKS` | Used in `recorder.lua` and `player.lua` |
 | `Matrix4x4.rotation` | `WORKS` | Used in `recorder.lua` |
 | `Quaternion.forward` | `WORKS` | Used in camera/anchor code |

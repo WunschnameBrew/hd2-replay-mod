@@ -18,10 +18,11 @@ REPLAY PLAYER (replay\player.lua):
   Left / Right     Rewind -3s / Skip +3s (hold to scrub)
   Up / Down        Speed cycle (0.25x / 0.50x / 1.00x / 2.00x)
   F10              Toggle static map buildings/props (default ON)
+  F11              Cycle Theater light brightness (DAY / BRIGHT / HIGH / SOFT / DIM / OFF)
 
 SETTINGS & OUTPUT DIRECTORY (%LOCALAPPDATA%\hd2dumps\):
   replay_<timestamp>.hd2r   Recorded match telemetry + static snapshot
-  replay_<timestamp>.hd2i   Stream index built by replay\build_replay.bat
+  replay_<timestamp>.hd2i   Stream index built by build_replay.bat
   latest_replay.txt         Filename pointer to newest .hd2r
   terrain_meta.txt          Top-down capture shot metadata
   terrain_<name>_*.dds      Linear depth & gbuffer0 DDS captures

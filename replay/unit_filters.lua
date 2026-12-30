@@ -311,4 +311,8 @@ return {
     ['ff044512891ef3e4'] = true,
     ['ff63390009e4b9d5'] = true,
     ['fff5d52c62e8c100'] = true,
+    -- Runtime trample and fog volume blobs.
+    ['40ae90fff236865b'] = true, -- trample blob
+    ['d40f23a128bd988d'] = true, -- trample blob water
+    ['620769fb47f74906'] = true, -- dynamic fog volume blob
 }

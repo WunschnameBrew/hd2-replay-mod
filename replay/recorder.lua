@@ -19,10 +19,6 @@
 -- TUNABLE SETTINGS (edit & hit F6 in-game to apply immediately)
 -- ============================================================================
 local TICK_HZ           = 15    -- Animation sample rate (15 Hz -> smooth full-FPS slerp in-engine)
-local MAX_TRACKED_UNITS = 600   -- Max concurrent animated units tracked (sorted nearest to divers)
-local MAX_BONED_ENEMIES = 150   -- Nearest N animated units get full skeletal bones; rest get root pos+rot
-local MAX_ENEMY_BONES   = 28    -- Core skeleton joints per animated unit
-local MAX_PROJ_UNITS    = 40    -- Max concurrent mid-match physical projectiles (grenades/rockets/beacons)
 local STATIC_PER_FRAME  = 300   -- Static map props dumped per frame on start (zero hitch)
 local SCAN_PER_FRAME    = 750   -- World units inspected per frame during discovery sweeps
 local SCAN_INTERVAL     = 1.0   -- Seconds between enemy discovery sweeps
@@ -55,6 +51,7 @@ if type(os_) == 'table' and type(os_.getenv) == 'function' then
 end
 
 local DIVER_HASH = '4d1c334d294dfa97'
+local DIVER_GIBS_MAT_HASH = 'a781f50f508ed81b'
 local GAMEPLAY_CAM_HASH = '465f4895f3dc98d1'
 local BAD_HASHES = { ['46cab355bd8d4d37'] = true }
 local IGNORE_STATIC_HASHES = {
@@ -188,6 +185,7 @@ local rec = {
     attached_units = {}, -- unit_handle -> true (diver armor/helmet/cape driven by parent diver)
     seen_static = {},   -- non-animated distant unit handles cached across sweeps
     seen_static_n = 0,
+    proj_watch = {},    -- candidate units waiting one sweep to confirm movement
     scan_job = nil,     -- { units, ui, anim_cands }
     first_scan_done = false,
     active_divers = {}, -- { { u, entry, x, y, z }, ... }
@@ -195,6 +193,7 @@ local rec = {
     diver_entries = {},
     static_job = nil,   -- { levels, li, units, ui, seen, count }
     static_done = 0,
+    ema_dt = 1.0 / 60.0, -- smoothed frame time for dynamic tick splitting
     notice = nil,
     notice_until = 0,
 }
@@ -304,6 +303,7 @@ local function stop_recording(now, reason)
     rec.attached_units = {}
     rec.seen_static = {}
     rec.seen_static_n = 0
+    rec.proj_watch = {}
     rec.scan_job = nil
     rec.first_scan_done = false
     rec.active_divers = {}
@@ -311,6 +311,8 @@ local function stop_recording(now, reason)
     rec.diver_entries = {}
     rec.rigs = {}
     rec.static_job = nil
+    rec.tick_job = nil
+    rec.bone_prof = {}
     rec.notice = fmt('SAVED %.1fMB (%d TICKS, %d PROPS)', mb, rec.ticks, rec.static_done)
     rec.notice_until = now + 6.0
 end
@@ -478,8 +480,7 @@ local function build_rig(u, hash, is_diver, no_bones)
                 if a.pri ~= b.pri then return a.pri > b.pri end
                 return a.ord < b.ord
             end)
-            local lim = min(#scored, MAX_ENEMY_BONES)
-            for i = 1, lim do names[#names + 1] = scored[i].name end
+            for i = 1, #scored do names[#names + 1] = scored[i].name end
         end
     end
 
@@ -487,18 +488,34 @@ local function build_rig(u, hash, is_diver, no_bones)
     local pos_names, pos_nodes = {}, {}
     local rot_names, rot_nodes = {}, {}
     local max_node = 1
+    local fbx_node = nil
+    if not is_diver and type(unit_api.scene_graph_parent) == 'function' then
+        local ok_fh, has_f = pcall(unit_api.has_node, u, 'FbxAxisSystem_ConvertNode')
+        if ok_fh and has_f then
+            local ok_fn, fni = pcall(unit_api.node, u, 'FbxAxisSystem_ConvertNode')
+            if ok_fn and type(fni) == 'number' and fni >= 1 then fbx_node = fni end
+        end
+    end
     for i = 1, #names do
         local bn = names[i]
         local ok_n, ni = pcall(unit_api.node, u, bn)
         if ok_n and type(ni) == 'number' and ni > 1 then
-            if ni > max_node then max_node = ni end
-            local clean_bn = bn:gsub('[|;,%s]', '')
-            if POS_BONE_SET[lower(bn)] then
-                pos_names[#pos_names + 1] = clean_bn
-                pos_nodes[#pos_nodes + 1] = ni
-            else
-                rot_names[#rot_names + 1] = clean_bn
-                rot_nodes[#rot_nodes + 1] = ni
+            local skip_fbx = false
+            if fbx_node then
+                -- Skip direct children of FbxAxisSystem_ConvertNode so bind-pose axis conversion stays intact.
+                local ok_sp, sp = pcall(unit_api.scene_graph_parent, u, ni)
+                if ok_sp and sp == fbx_node then skip_fbx = true end
+            end
+            if not skip_fbx then
+                if ni > max_node then max_node = ni end
+                local clean_bn = bn:gsub('[|;,%s]', '')
+                if POS_BONE_SET[lower(bn)] then
+                    pos_names[#pos_names + 1] = clean_bn
+                    pos_nodes[#pos_nodes + 1] = ni
+                else
+                    rot_names[#rot_names + 1] = clean_bn
+                    rot_nodes[#rot_nodes + 1] = ni
+                end
             end
         end
     end
@@ -525,11 +542,21 @@ local function track_unit(u, hash, is_diver, is_local, t_rel, is_proj)
     if rec.tracked[u] then return end
     local rig = rec.rigs[hash] or build_rig(u, hash, is_diver, is_proj == true)
 
+    local rx, ry, rz = nil, nil, nil
+    if S.Unit and type(S.Unit.world_position) == 'function' then
+        local ok_p, vp = pcall(S.Unit.world_position, u, 1)
+        if ok_p and vp and S.Vector3 then
+            local tx, ty, tz = S.Vector3.to_elements(vp)
+            if type(tx) == 'number' then rx, ry, rz = tx, ty, tz end
+        end
+    end
+
     local id = rec.next_id
     rec.next_id = id + 1
     local entry = {
         u = u, id = id, hash = hash, is_diver = is_diver, is_local = is_local,
         is_proj = (is_proj == true), still_since = nil,
+        rx = rx, ry = ry, rz = rz,
         nodes = rig.nodes, n_pos = rig.n_pos, max_node = rig.max_node or 1,
         dist2 = 0, attach_seen = {}
     }
@@ -647,7 +674,21 @@ local function step_static_snapshot()
                                                     if ok_p and vp and ok_r and qr then
                                                         local x, y, z = v3_api.to_elements(vp)
                                                         local qx, qy, qz, qw = q_api.to_elements(qr)
-                                                        if type(x) == 'number' and type(qx) == 'number' then
+                                                        local near_enemy_part = false
+                                                        if job.did_world and type(x) == 'number' and (ex + ey + ez) < 4.0 then
+                                                            -- Skip small world units near a tracked enemy so sub-units do not freeze in STATIC.
+                                                            local tl = rec.tracked_list
+                                                            for ei = 1, #tl do
+                                                                local e = tl[ei]
+                                                                if not e.is_diver and not e.is_proj and e.rx
+                                                                    and abs(x - e.rx) < 1.5 and abs(y - e.ry) < 1.5
+                                                                    and (z - e.rz) > -0.5 and (z - e.rz) < 3.5 then
+                                                                    near_enemy_part = true
+                                                                    break
+                                                                end
+                                                            end
+                                                        end
+                                                        if not near_enemy_part and type(x) == 'number' and type(qx) == 'number' then
                                                             local sx, sy, sz = 1, 1, 1
                                                             local got_s = false
                                                             if has_wpose and has_mscale then
@@ -784,7 +825,7 @@ local function step_discovery_sweep(w, cx, cy, cz, now)
 
     local unit_api, v3_api = S.Unit, S.Vector3
     local DIVER_PROBE_NODES = { 'hips', 'spine1', 'head', 'cape1', 'r_hand' }
-    local ENEMY_PROBE_NODES = { 'root', 'boss', 'pelvis', 'hips', 'turret', 'chest', 'chassi', 'spine1' }
+    local ENEMY_PROBE_NODES = { 'root', 'boss', 'pelvis', 'hips', 'turret', 'chest', 'chassi', 'spine1', 'head', 'cabin', 'body', 'weapon', 'backpack' }
     local has_vis_api = (S.Mesh and type(unit_api.mesh) == 'function' and type(S.Mesh.visibility) == 'function')
     local has_node_api = (type(unit_api.has_node) == 'function')
     local has_nsg_api = (type(unit_api.num_scene_graph_items) == 'function')
@@ -808,7 +849,6 @@ local function step_discovery_sweep(w, cx, cy, cz, now)
     local units = job.units
     local n_units = #units
     local stop_i = min(n_units, job.ui + SCAN_PER_FRAME - 1)
-    local want_anim = (#rec.tracked_list < MAX_TRACKED_UNITS)
 
     for i = job.ui, stop_i do
         local u = units[i]
@@ -817,51 +857,49 @@ local function step_discovery_sweep(w, cx, cy, cz, now)
             if ok_a and alive and has_root_node(unit_api, u) then
                 local ok_sm, has_sm = pcall(sm_fn, u)
                 if ok_sm and has_sm then
-                    if want_anim then
-                        local ok_dn, dn = pcall(unit_api.debug_name, u)
-                        local hex = type(dn) == 'string' and dn:match('#ID%[(%x+)%]') or nil
-                        local hex_l = hex and lower(hex) or nil
-                        if not hex_l or hex_l == DIVER_HASH or BAD_HASHES[hex_l] or IGNORE_ANIM_HASHES[hex_l] then
-                            if hex_l and (BAD_HASHES[hex_l] or IGNORE_ANIM_HASHES[hex_l]) then
-                                rec.seen_static[u] = true
-                                rec.seen_static_n = rec.seen_static_n + 1
-                            end
-                        else
-                            local d2 = 1e18
-                            local ok_p, vp = pcall(wpos_fn, u, 1)
-                            if ok_p and vp then
-                                local ux, uy, uz = v3_elems(vp)
-                                if type(ux) == 'number' then
-                                    if #divers > 0 then
-                                        for di = 1, #divers do
-                                            local dd = divers[di]
-                                            local dd2 = (ux - dd.x)^2 + (uy - dd.y)^2 + (uz - dd.z)^2
-                                            if dd2 < d2 then d2 = dd2 end
-                                        end
-                                    elseif cx then
-                                        d2 = (ux - cx)^2 + (uy - cy)^2 + (uz - cz)^2
-                                    else
-                                        d2 = 0
+                    local ok_dn, dn = pcall(unit_api.debug_name, u)
+                    local hex = type(dn) == 'string' and dn:match('#ID%[(%x+)%]') or nil
+                    local hex_l = hex and lower(hex) or nil
+                    if not hex_l or hex_l == DIVER_HASH or BAD_HASHES[hex_l] or IGNORE_ANIM_HASHES[hex_l] then
+                        if hex_l and (BAD_HASHES[hex_l] or IGNORE_ANIM_HASHES[hex_l]) then
+                            rec.seen_static[u] = true
+                            rec.seen_static_n = rec.seen_static_n + 1
+                        end
+                    else
+                        local d2 = 1e18
+                        local ok_p, vp = pcall(wpos_fn, u, 1)
+                        if ok_p and vp then
+                            local ux, uy, uz = v3_elems(vp)
+                            if type(ux) == 'number' then
+                                if #divers > 0 then
+                                    for di = 1, #divers do
+                                        local dd = divers[di]
+                                        local dd2 = (ux - dd.x)^2 + (uy - dd.y)^2 + (uz - dd.z)^2
+                                        if dd2 < d2 then d2 = dd2 end
                                     end
+                                elseif cx then
+                                    d2 = (ux - cx)^2 + (uy - cy)^2 + (uz - cz)^2
+                                else
+                                    d2 = 0
                                 end
                             end
-                            if d2 <= track_r2 then
-                                local ok_nm, nm = pcall(unit_api.num_meshes, u)
-                                if ok_nm and type(nm) == 'number' and nm > 0 then
-                                    local any_vis = true
-                                    if has_vis_api then
-                                        any_vis = false
-                                        for mi = 1, nm do
-                                            local ok_m, m = pcall(unit_api.mesh, u, mi)
-                                            if ok_m and m then
-                                                local ok_v, v = pcall(S.Mesh.visibility, m)
-                                                if ok_v and v == true then any_vis = true; break end
-                                            end
+                        end
+                        if d2 <= track_r2 then
+                            local ok_nm, nm = pcall(unit_api.num_meshes, u)
+                            if ok_nm and type(nm) == 'number' and nm > 0 then
+                                local any_vis = true
+                                if has_vis_api then
+                                    any_vis = false
+                                    for mi = 1, nm do
+                                        local ok_m, m = pcall(unit_api.mesh, u, mi)
+                                        if ok_m and m then
+                                            local ok_v, v = pcall(S.Mesh.visibility, m)
+                                            if ok_v and v == true then any_vis = true; break end
                                         end
                                     end
-                                    if any_vis then
-                                        job.anim_cands[#job.anim_cands + 1] = { u = u, hash = hex_l, dist2 = d2 }
-                                    end
+                                end
+                                if any_vis then
+                                    job.anim_cands[#job.anim_cands + 1] = { u = u, hash = hex_l, dist2 = d2 }
                                 end
                             end
                         end
@@ -882,6 +920,7 @@ local function step_discovery_sweep(w, cx, cy, cz, now)
                             end
                             local attached = false
                             local tracked_as_proj = false
+                            local box_sum = nil
                             if best_d2 <= 0.0225 and best_d then
                                 local nsg_ok = true
                                 if has_nsg_api then
@@ -918,9 +957,41 @@ local function step_discovery_sweep(w, cx, cy, cz, now)
                                                 if hex_l and not BAD_HASHES[hex_l] and not IGNORE_STATIC_HASHES[hex_l] then
                                                     rec.attached_units[u] = true
                                                     attached = true
-                                                    if not best_d.entry.attach_seen[hex_l] then
+                                                    -- Skip undergarment dismemberment gib units attached to live Helldivers.
+                                                    local has_gibs = false
+                                                    if S.IdString64 and S.Mesh and S.Material
+                                                        and type(S.Material.id64) == 'function'
+                                                        and type(S.Mesh.num_materials) == 'function'
+                                                        and type(S.Mesh.material) == 'function'
+                                                        and type(S.IdString64.to_hex) == 'function' then
+                                                        for mi = 1, nm do
+                                                            local ok_m, m = pcall(unit_api.mesh, u, mi)
+                                                            if ok_m and m then
+                                                                local ok_mc, mc = pcall(S.Mesh.num_materials, m)
+                                                                if ok_mc and type(mc) == 'number' then
+                                                                    for ki = 1, mc do
+                                                                        local ok_mt, mat = pcall(S.Mesh.material, m, ki)
+                                                                        if ok_mt and mat then
+                                                                            local ok_id, mid = pcall(S.Material.id64, mat)
+                                                                            if ok_id and mid then
+                                                                                local ok_hx, hs = pcall(S.IdString64.to_hex, mid)
+                                                                                if ok_hx and type(hs) == 'string' and lower(hs) == DIVER_GIBS_MAT_HASH then
+                                                                                    has_gibs = true
+                                                                                    break
+                                                                                end
+                                                                            end
+                                                                        end
+                                                                    end
+                                                                end
+                                                            end
+                                                            if has_gibs then break end
+                                                        end
+                                                    end
+                                                    if not has_gibs and not best_d.entry.attach_seen[hex_l] then
                                                         best_d.entry.attach_seen[hex_l] = true
                                                         write_line(fmt('ATTACH|%d|%s', best_d.entry.id, hex_l))
+                                                    elseif has_gibs then
+                                                        best_d.entry.attach_seen[hex_l] = true
                                                     end
                                                 end
                                             end
@@ -942,19 +1013,25 @@ local function step_discovery_sweep(w, cx, cy, cz, now)
                                         end
                                     end
                                     if any_vis then
-                                        if has_node_api then
-                                            local nsg_ok = true
-                                            if has_nsg_api then
-                                                local ok_sg, nsg = pcall(unit_api.num_scene_graph_items, u)
-                                                nsg_ok = (ok_sg and type(nsg) == 'number' and nsg >= 2)
-                                            end
-                                            if nsg_ok then
-                                                local tl = rec.tracked_list
-                                                for ei = 1, #tl do
-                                                    local e = tl[ei]
-                                                    if not e.is_diver and not e.is_proj and e.rx and #e.nodes >= 4
-                                                        and abs(ux - e.rx) < 0.35 and abs(uy - e.ry) < 0.35 and abs(uz - e.rz) < 1.5 then
-                                                        local shares_bone = false
+                                        local ok_bx, _, hext = pcall(unit_api.box, u)
+                                        if ok_bx and hext then
+                                            local ex, ey, ez = v3_elems(hext)
+                                            if type(ex) == 'number' then box_sum = ex + ey + ez end
+                                        end
+                                        local nsg_ok = true
+                                        if has_nsg_api then
+                                            local ok_sg, nsg = pcall(unit_api.num_scene_graph_items, u)
+                                            nsg_ok = (ok_sg and type(nsg) == 'number' and nsg >= 2)
+                                        end
+                                        if nsg_ok then
+                                            local tl = rec.tracked_list
+                                            for ei = 1, #tl do
+                                                local e = tl[ei]
+                                                if not e.is_diver and not e.is_proj and e.rx and #e.nodes >= 4
+                                                    and abs(ux - e.rx) < 0.85 and abs(uy - e.ry) < 0.85
+                                                    and (uz - e.rz) > -0.5 and (uz - e.rz) < 3.2 then
+                                                    local shares_bone = false
+                                                    if has_node_api then
                                                         for bi = 1, #ENEMY_PROBE_NODES do
                                                             local ok_hn, has_n = pcall(unit_api.has_node, u, ENEMY_PROBE_NODES[bi])
                                                             if ok_hn and has_n == true then
@@ -962,38 +1039,69 @@ local function step_discovery_sweep(w, cx, cy, cz, now)
                                                                 break
                                                             end
                                                         end
-                                                        if shares_bone then
-                                                            local ok_dn, dn = pcall(unit_api.debug_name, u)
-                                                            local hex = type(dn) == 'string' and dn:match('#ID%[(%x+)%]') or nil
-                                                            local hex_l = hex and lower(hex) or nil
-                                                            if hex_l and not BAD_HASHES[hex_l] and not IGNORE_STATIC_HASHES[hex_l] then
-                                                                rec.attached_units[u] = true
-                                                                attached = true
-                                                                if not e.attach_seen[hex_l] then
-                                                                    e.attach_seen[hex_l] = true
+                                                    end
+                                                    -- Match small sub-units near an enemy even if bone names differ.
+                                                    local small_coloc = (not shares_bone) and (box_sum ~= nil and box_sum < 3.0)
+                                                        and abs(ux - e.rx) < 0.6 and abs(uy - e.ry) < 0.6
+                                                        and (uz - e.rz) > -0.2 and (uz - e.rz) < 2.6
+                                                    if shares_bone or small_coloc then
+                                                        local ok_dn, dn = pcall(unit_api.debug_name, u)
+                                                        local hex = type(dn) == 'string' and dn:match('#ID%[(%x+)%]') or nil
+                                                        local hex_l = hex and lower(hex) or nil
+                                                        if hex_l and not BAD_HASHES[hex_l] and not IGNORE_STATIC_HASHES[hex_l] then
+                                                            rec.attached_units[u] = true
+                                                            attached = true
+                                                            if not e.attach_seen[hex_l] then
+                                                                e.attach_seen[hex_l] = true
+                                                                local ox, oy, oz = 0, 0, 0
+                                                                local m4_api = S.Matrix4x4
+                                                                if m4_api and type(m4_api.inverse) == 'function'
+                                                                    and type(m4_api.transform) == 'function'
+                                                                    and type(unit_api.world_pose) == 'function' then
+                                                                    local ok_ep, epose = pcall(unit_api.world_pose, e.u, 1)
+                                                                    if ok_ep and epose then
+                                                                        local ok_inv, pinv = pcall(m4_api.inverse, epose)
+                                                                        if ok_inv and pinv then
+                                                                            local ok_lp, lp = pcall(m4_api.transform, pinv, vp)
+                                                                            if ok_lp and lp then
+                                                                                local tx, ty, tz = v3_elems(lp)
+                                                                                if type(tx) == 'number' then ox, oy, oz = tx, ty, tz end
+                                                                            end
+                                                                        end
+                                                                    end
+                                                                end
+                                                                if (abs(ox) + abs(oy) + abs(oz)) > 0.05 then
+                                                                    write_line(fmt('ATTACH|%d|%s|%.3f,%.3f,%.3f', e.id, hex_l, ox, oy, oz))
+                                                                else
                                                                     write_line(fmt('ATTACH|%d|%s', e.id, hex_l))
                                                                 end
-                                                                break
                                                             end
+                                                            break
                                                         end
                                                     end
                                                 end
                                             end
                                         end
-                                        if not attached and rec.first_scan_done and best_d2 <= 10000.0
-                                            and rec.proj_count < MAX_PROJ_UNITS and #rec.tracked_list < MAX_TRACKED_UNITS then
-                                            local ok_bx, _, hext = pcall(unit_api.box, u)
-                                            if ok_bx and hext then
-                                                local ex, ey, ez = v3_elems(hext)
-                                                local bsum = (type(ex) == 'number') and (ex + ey + ez) or 0
-                                                if bsum > 0.12 and bsum < 2.2 then
-                                                    local ok_dn, dn = pcall(unit_api.debug_name, u)
-                                                    local hex = type(dn) == 'string' and dn:match('#ID%[(%x+)%]') or nil
-                                                    local hex_l = hex and lower(hex) or nil
-                                                    if hex_l and not BAD_HASHES[hex_l] and not IGNORE_STATIC_HASHES[hex_l] then
-                                                        track_unit(u, hex_l, false, false, now - rec.start_t, true)
-                                                        rec.proj_count = rec.proj_count + 1
-                                                        tracked_as_proj = true
+                                        if not attached and rec.first_scan_done and best_d2 <= 10000.0 then
+                                            if box_sum and box_sum > 0.12 and box_sum < 2.2 then
+                                                local ok_dn, dn = pcall(unit_api.debug_name, u)
+                                                local hex = type(dn) == 'string' and dn:match('#ID%[(%x+)%]') or nil
+                                                local hex_l = hex and lower(hex) or nil
+                                                if hex_l and not BAD_HASHES[hex_l] and not IGNORE_STATIC_HASHES[hex_l] then
+                                                    local pw = rec.proj_watch[u]
+                                                    if not pw then
+                                                        -- Wait one sweep so stationary props are not tracked as projectiles.
+                                                        rec.proj_watch[u] = { x = ux, y = uy, z = uz }
+                                                    else
+                                                        rec.proj_watch[u] = nil
+                                                        if (abs(ux - pw.x) + abs(uy - pw.y) + abs(uz - pw.z)) > 0.05 then
+                                                            track_unit(u, hex_l, false, false, now - rec.start_t, true)
+                                                            rec.proj_count = rec.proj_count + 1
+                                                            tracked_as_proj = true
+                                                        else
+                                                            rec.seen_static[u] = true
+                                                            rec.seen_static_n = rec.seen_static_n + 1
+                                                        end
                                                     end
                                                 end
                                             end
@@ -1001,7 +1109,10 @@ local function step_discovery_sweep(w, cx, cy, cz, now)
                                     end
                                 end
                             end
-                            if best_d2 > 4.0 and not attached and not tracked_as_proj then
+                            -- Do not mark small units static until this sweep adds new enemy parents.
+                            if best_d2 > 4.0 and not attached and not tracked_as_proj
+                                and not rec.seen_static[u] and not rec.proj_watch[u]
+                                and rec.first_scan_done and (#job.anim_cands == 0 or (box_sum ~= nil and box_sum >= 3.0)) then
                                 rec.seen_static[u] = true
                                 rec.seen_static_n = rec.seen_static_n + 1
                             end
@@ -1018,11 +1129,10 @@ local function step_discovery_sweep(w, cx, cy, cz, now)
         rec.first_scan_done = true
         rec.next_scan = now + SCAN_INTERVAL
         local cands = job.anim_cands
-        if #cands > 0 and #rec.tracked_list < MAX_TRACKED_UNITS then
+        if #cands > 0 then
             sort(cands, by_dist2)
             local cur_t = now - rec.start_t
             for i = 1, #cands do
-                if #rec.tracked_list >= MAX_TRACKED_UNITS then break end
                 local c = cands[i]
                 local ok_a, alive = pcall(alive_fn, c.u)
                 if ok_a and alive then
@@ -1033,7 +1143,134 @@ local function step_discovery_sweep(w, cx, cy, cz, now)
     end
 end
 
-local function record_tick(w, now, cx, cy, cz, fx, fy, fz)
+-- Persistent scratch arrays reused across 15 Hz ticks to avoid Lua GC churn.
+local SCR = { cand = {}, diver_pos = {}, list_a = {}, list_b = {}, enemies = {}, u_parts = {}, b_parts = {} }
+local BONE_PROF_SAMPLES = 30
+
+local function trim_tail(t, n)
+    for k = n + 1, #t do
+        t[k] = nil
+    end
+end
+
+local function write_unit_bones(e, u, lpos_fn, lrot_fn, v3_elems, q_elems, bp)
+    local nodes = e.nodes
+    local n_nodes = #nodes
+    bp[1] = e.id
+    bp[2] = floor(e.rx * 100 + 0.5) * 0.01
+    bp[3] = floor(e.ry * 100 + 0.5) * 0.01
+    bp[4] = floor(e.rz * 100 + 0.5) * 0.01
+    bp[5] = floor(e.qx * 10000 + 0.5) * 0.0001
+    bp[6] = floor(e.qy * 10000 + 0.5) * 0.0001
+    bp[7] = floor(e.qz * 10000 + 0.5) * 0.0001
+    bp[8] = floor(e.qw * 10000 + 0.5) * 0.0001
+    local nb = 8
+    local n_pos = e.n_pos or 0
+    for j = 1, n_pos do
+        local lp = lpos_fn(u, nodes[j])
+        if lp then
+            local px, py, pz = v3_elems(lp)
+            if type(px) == 'number' and px == px and abs(px) < 1e7 then
+                bp[nb + 1] = floor(px * 1000 + 0.5) * 0.001
+                bp[nb + 2] = floor(py * 1000 + 0.5) * 0.001
+                bp[nb + 3] = floor(pz * 1000 + 0.5) * 0.001
+            else
+                bp[nb + 1] = 0; bp[nb + 2] = 0; bp[nb + 3] = 0
+            end
+        else
+            bp[nb + 1] = 0; bp[nb + 2] = 0; bp[nb + 3] = 0
+        end
+        nb = nb + 3
+    end
+
+    local prof = nil
+    if not e.is_diver and e.hash then
+        local bp_map = rec.bone_prof
+        prof = bp_map[e.hash]
+        if not prof then
+            prof = { n_nodes = n_nodes, samples = 0, locked = false, moved = {}, active_idx = nil }
+            bp_map[e.hash] = prof
+        end
+    end
+
+    local base_rot = nb
+    local bref = e.bone_init
+    if prof and prof.locked and prof.n_nodes == n_nodes and bref then
+        local tot = n_nodes * 4
+        for k = 1, tot do
+            bp[base_rot + k] = bref[k]
+        end
+        local aidx = prof.active_idx
+        for ai = 1, #aidx do
+            local j = aidx[ai]
+            local lr = lrot_fn(u, nodes[j])
+            if lr then
+                local bqx, bqy, bqz, bqw = q_elems(lr)
+                if type(bqx) == 'number' and bqx == bqx then
+                    local off = base_rot + (j - 1) * 4
+                    bp[off + 1] = floor(bqx * 10000 + 0.5) * 0.0001
+                    bp[off + 2] = floor(bqy * 10000 + 0.5) * 0.0001
+                    bp[off + 3] = floor(bqz * 10000 + 0.5) * 0.0001
+                    bp[off + 4] = floor(bqw * 10000 + 0.5) * 0.0001
+                end
+            end
+        end
+        return base_rot + tot
+    end
+
+    local init_now = (not bref)
+    if init_now then
+        bref = {}
+        e.bone_init = bref
+    end
+    local any_moved = false
+    for j = 1, n_nodes do
+        local rx, ry, rz, rw = 0, 0, 0, 1
+        local lr = lrot_fn(u, nodes[j])
+        if lr then
+            local bqx, bqy, bqz, bqw = q_elems(lr)
+            if type(bqx) == 'number' and bqx == bqx then
+                rx = floor(bqx * 10000 + 0.5) * 0.0001
+                ry = floor(bqy * 10000 + 0.5) * 0.0001
+                rz = floor(bqz * 10000 + 0.5) * 0.0001
+                rw = floor(bqw * 10000 + 0.5) * 0.0001
+            end
+        end
+        local off = (j - 1) * 4
+        if init_now then
+            bref[off + 1] = rx; bref[off + 2] = ry; bref[off + 3] = rz; bref[off + 4] = rw
+        elseif prof and not prof.locked and prof.n_nodes == n_nodes then
+            local d = abs(rx - bref[off + 1]) + abs(ry - bref[off + 2]) + abs(rz - bref[off + 3]) + abs(rw - bref[off + 4])
+            if d > 0.002 then
+                prof.moved[j] = true
+                any_moved = true
+            end
+        end
+        bp[nb + 1] = rx; bp[nb + 2] = ry; bp[nb + 3] = rz; bp[nb + 4] = rw
+        nb = nb + 4
+    end
+
+    -- Lock rigs after sample window, once per tick, even with 0 moved bones.
+    if prof and not prof.locked and prof.n_nodes == n_nodes and not init_now then
+        if prof.last_tick ~= rec.ticks then
+            prof.last_tick = rec.ticks
+            prof.samples = prof.samples + 1
+            if prof.samples >= BONE_PROF_SAMPLES then
+                local aidx = {}
+                for j = 1, n_nodes do
+                    if prof.moved[j] then
+                        aidx[#aidx + 1] = j
+                    end
+                end
+                prof.active_idx = aidx
+                prof.locked = true
+            end
+        end
+    end
+    return nb
+end
+
+local function start_tick_job(w, now, cx, cy, cz, fx, fy, fz)
     local t0 = clock()
     local t_rel = now - rec.start_t
     local unit_api, v3_api, q_api = S.Unit, S.Vector3, S.Quaternion
@@ -1041,18 +1278,19 @@ local function record_tick(w, now, cx, cy, cz, fx, fy, fz)
     local nsg_fn = unit_api.num_scene_graph_items
     local wpos_fn = unit_api.world_position
     local wrot_fn = unit_api.world_rotation
-    local lpos_fn = unit_api.local_position
-    local lrot_fn = unit_api.local_rotation
     local v3_elems = v3_api.to_elements
     local q_elems = q_api.to_elements
     local has_nsg_fn = (type(nsg_fn) == 'function')
     local release_r2 = RELEASE_RADIUS * RELEASE_RADIUS
 
     -- Pass 1: Read transforms for tracked units and gather active diver positions.
-    local cand_list = {}
-    local diver_pos = {}
-    for i = 1, #rec.tracked_list do
-        local e = rec.tracked_list[i]
+    local src_list = rec.tracked_list
+    local cand_list = SCR.cand
+    local diver_pos = SCR.diver_pos
+    local n_cand = 0
+    local n_div = 0
+    for i = 1, #src_list do
+        local e = src_list[i]
         local ok_a, alive = pcall(alive_fn, e.u)
         local nsg = 999999
         if ok_a and alive and has_nsg_fn then
@@ -1065,16 +1303,24 @@ local function record_tick(w, now, cx, cy, cz, fx, fy, fz)
             if ok_p and vp and ok_r and qr then
                 local rx, ry, rz = v3_elems(vp)
                 local qx, qy, qz, qw = q_elems(qr)
-                if type(rx) == 'number' and type(qx) == 'number' then
+                if type(rx) == 'number' and type(qx) == 'number' and rx == rx and qx == qx then
                     e.rx, e.ry, e.rz = rx, ry, rz
                     e.qx, e.qy, e.qz, e.qw = qx, qy, qz, qw
                     e.can_bones = (nsg >= (e.max_node or 1))
                     e.want_bones = (e.is_diver and e.can_bones)
                     if e.is_diver then
-                        diver_pos[#diver_pos + 1] = { u = e.u, entry = e, x = rx, y = ry, z = rz }
+                        local dp = e._dpos
+                        if not dp then
+                            dp = { u = e.u, entry = e }
+                            e._dpos = dp
+                        end
+                        dp.x, dp.y, dp.z = rx, ry, rz
+                        n_div = n_div + 1
+                        diver_pos[n_div] = dp
                     end
                 end
-                cand_list[#cand_list + 1] = e
+                n_cand = n_cand + 1
+                cand_list[n_cand] = e
             else
                 rec.tracked[e.u] = nil
                 write_line(fmt('END|%.3f|%d', t_rel, e.id))
@@ -1084,16 +1330,18 @@ local function record_tick(w, now, cx, cy, cz, fx, fy, fz)
             write_line(fmt('END|%.3f|%d', t_rel, e.id))
         end
     end
-    if #diver_pos > 0 then
+    trim_tail(cand_list, n_cand)
+    trim_tail(diver_pos, n_div)
+    if n_div > 0 then
         rec.active_divers = diver_pos
     end
 
     -- Pass 2: Measure diver-bubble distance, release far non-diver units, and rank enemies for bones.
-    local alive_list = {}
-    local enemies = {}
+    -- Ping-pong between two backing arrays so track_unit appends never alias next tick's read.
+    local alive_list = (src_list == SCR.list_a) and SCR.list_b or SCR.list_a
+    local n_alive = 0
     local live_proj = 0
-    local n_div = #diver_pos
-    for i = 1, #cand_list do
+    for i = 1, n_cand do
         local e = cand_list[i]
         local d2 = 0
         if e.rx then
@@ -1122,89 +1370,125 @@ local function record_tick(w, now, cx, cy, cz, fx, fy, fz)
         end
         if drop_proj or (not e.is_diver and e.rx and d2 > release_r2) then
             rec.tracked[e.u] = nil
+            if drop_proj then
+                rec.seen_static[e.u] = true
+                rec.seen_static_n = rec.seen_static_n + 1
+            end
             write_line(fmt('END|%.3f|%d', t_rel, e.id))
         else
-            alive_list[#alive_list + 1] = e
+            n_alive = n_alive + 1
+            alive_list[n_alive] = e
             if e.is_proj then
                 live_proj = live_proj + 1
-            elseif not e.is_diver and e.can_bones then
-                enemies[#enemies + 1] = e
+            elseif e.can_bones then
+                e.want_bones = true
             end
         end
     end
+    trim_tail(alive_list, n_alive)
     rec.tracked_list = alive_list
     rec.proj_count = live_proj
 
-    -- Nearest MAX_BONED_ENEMIES get full skeletal bone rotations; rest get root pos+rot
-    sort(enemies, by_dist2)
-    local boned_count = 0
-    local boned_lim = min(#enemies, MAX_BONED_ENEMIES)
-    for i = 1, boned_lim do enemies[i].want_bones = true end
+    local frames_per_tick = max(1, floor((1.0 / TICK_HZ) / (rec.ema_dt or (1.0 / 60.0))))
+    local dyn_batch = max(1, floor((n_alive + frames_per_tick - 1) / frames_per_tick))
 
-    local u_parts = {}
-    for i = 1, #alive_list do
-        local e = alive_list[i]
-        if e.rx then
-            if e.want_bones and #e.nodes > 0 then
+    rec.tick_job = {
+        t_rel = t_rel,
+        t0 = t0,
+        acc_ms = (clock() - t0) * 1000,
+        list = alive_list,
+        n = n_alive,
+        i = 1,
+        n_up = 0,
+        boned = 0,
+        batch = dyn_batch,
+    }
+end
+
+local function step_tick_job(w)
+    local job = rec.tick_job
+    if not job then return end
+    local ts0 = clock()
+    local unit_api, v3_api, q_api = S.Unit, S.Vector3, S.Quaternion
+    local alive_fn = unit_api.alive
+    local nsg_fn = unit_api.num_scene_graph_items
+    local lpos_fn = unit_api.local_position
+    local lrot_fn = unit_api.local_rotation
+    local v3_elems = v3_api.to_elements
+    local q_elems = q_api.to_elements
+    local has_nsg_fn = (type(nsg_fn) == 'function')
+
+    local list = job.list
+    local u_parts = SCR.u_parts
+    local bp = SCR.b_parts
+    local start_i = job.i
+    local end_i = min(job.n, start_i + job.batch - 1)
+    local n_up = job.n_up
+    local boned_count = job.boned
+    local check_alive = (start_i > 1)
+
+    for i = start_i, end_i do
+        local e = list[i]
+        if e and e.rx then
+            local nodes = e.nodes
+            local do_bones = (e.want_bones and #nodes > 0)
+            if do_bones and check_alive then
+                if not alive_fn(e.u) then
+                    do_bones = false
+                elseif has_nsg_fn and (nsg_fn(e.u) or 0) < (e.max_node or 1) then
+                    do_bones = false
+                end
+            end
+            if do_bones then
                 boned_count = boned_count + 1
-                local b_parts = {}
-                local n_pos = e.n_pos or 0
-                for j = 1, n_pos do
-                    local ok_lp, lp = pcall(lpos_fn, e.u, e.nodes[j])
-                    if ok_lp and lp then
-                        local px, py, pz = v3_elems(lp)
-                        if type(px) == 'number' then
-                            b_parts[#b_parts + 1] = fmt('%.3f,%.3f,%.3f', px, py, pz)
-                        else
-                            b_parts[#b_parts + 1] = '0,0,0'
-                        end
-                    else
-                        b_parts[#b_parts + 1] = '0,0,0'
-                    end
-                end
-                for j = 1, #e.nodes do
-                    local ok_lr, lr = pcall(lrot_fn, e.u, e.nodes[j])
-                    if ok_lr and lr then
-                        local bqx, bqy, bqz, bqw = q_elems(lr)
-                        if type(bqx) == 'number' then
-                            b_parts[#b_parts + 1] = fmt('%.4f,%.4f,%.4f,%.4f', bqx, bqy, bqz, bqw)
-                        else
-                            b_parts[#b_parts + 1] = '0,0,0,1'
-                        end
-                    else
-                        b_parts[#b_parts + 1] = '0,0,0,1'
-                    end
-                end
-                u_parts[#u_parts + 1] = fmt('%d,%.2f,%.2f,%.2f,%.4f,%.4f,%.4f,%.4f,%s',
-                    e.id, e.rx, e.ry, e.rz, e.qx, e.qy, e.qz, e.qw, concat(b_parts, ','))
+                local nb = write_unit_bones(e, e.u, lpos_fn, lrot_fn, v3_elems, q_elems, bp)
+                n_up = n_up + 1
+                u_parts[n_up] = concat(bp, ',', 1, nb)
             else
                 local cr = e.cached_root_str
                 if cr and abs(e.rx - e.lrx) + abs(e.ry - e.lry) + abs(e.rz - e.lrz) < 0.005
                     and abs(e.qx - e.lqx) + abs(e.qy - e.lqy) + abs(e.qz - e.lqz) + abs(e.qw - e.lqw) < 0.002 then
-                    u_parts[#u_parts + 1] = cr
+                    n_up = n_up + 1
+                    u_parts[n_up] = cr
                 else
-                    cr = fmt('%d,%.2f,%.2f,%.2f,%.4f,%.4f,%.4f,%.4f',
-                        e.id, e.rx, e.ry, e.rz, e.qx, e.qy, e.qz, e.qw)
+                    bp[1] = e.id
+                    bp[2] = floor(e.rx * 100 + 0.5) * 0.01
+                    bp[3] = floor(e.ry * 100 + 0.5) * 0.01
+                    bp[4] = floor(e.rz * 100 + 0.5) * 0.01
+                    bp[5] = floor(e.qx * 10000 + 0.5) * 0.0001
+                    bp[6] = floor(e.qy * 10000 + 0.5) * 0.0001
+                    bp[7] = floor(e.qz * 10000 + 0.5) * 0.0001
+                    bp[8] = floor(e.qw * 10000 + 0.5) * 0.0001
+                    cr = concat(bp, ',', 1, 8)
                     e.cached_root_str = cr
                     e.lrx, e.lry, e.lrz = e.rx, e.ry, e.rz
                     e.lqx, e.lqy, e.lqz, e.lqw = e.qx, e.qy, e.qz, e.qw
-                    u_parts[#u_parts + 1] = cr
+                    n_up = n_up + 1
+                    u_parts[n_up] = cr
                 end
             end
         end
     end
 
-    if #u_parts > 0 then
-        write_line(fmt('T|%.3f|%s', t_rel, concat(u_parts, ';')))
-    end
+    job.i = end_i + 1
+    job.n_up = n_up
+    job.boned = boned_count
+    local loop_ms = (clock() - ts0) * 1000
+    job.acc_ms = job.acc_ms + loop_ms
 
-    rec.ticks = rec.ticks + 1
-    if not rec.wrote_latest and rec.fname and rec.ticks >= 15 then
-        write_latest_ptr(rec.fname)
+    if job.i > job.n then
+        if n_up > 0 then
+            write_line(fmt('T|%.3f|%s', job.t_rel, concat(u_parts, ';', 1, n_up)))
+        end
+        rec.ticks = rec.ticks + 1
+        if not rec.wrote_latest and rec.fname and rec.ticks >= 15 then
+            write_latest_ptr(rec.fname)
+        end
+        rec.last_units = job.n
+        rec.last_boned = boned_count
+        rec.last_tick_ms = job.acc_ms
+        rec.tick_job = nil
     end
-    rec.last_units = #alive_list
-    rec.last_boned = boned_count
-    rec.last_tick_ms = (clock() - t0) * 1000
 end
 
 local function start_recording(w, now)
@@ -1242,12 +1526,16 @@ local function start_recording(w, now)
     rec.attached_units = {}
     rec.seen_static = {}
     rec.seen_static_n = 0
+    rec.proj_watch = {}
     rec.scan_job = nil
     rec.first_scan_done = false
     rec.active_divers = {}
     rec.proj_count = 0
     rec.diver_entries = {}
     rec.static_done = 0
+    rec.tick_job = nil
+    rec.bone_prof = {}
+    rec.ema_dt = 1.0 / 60.0
     rec.notice = nil
 
     write_line(fmt('INIT|%d|%s', TICK_HZ, ts))
@@ -1337,6 +1625,9 @@ end
 
 function update(dt)
     local now = clock()
+    if type(dt) == 'number' and dt > 0.001 and dt < 0.25 then
+        rec.ema_dt = (rec.ema_dt or (1.0 / 60.0)) * 0.9 + dt * 0.1
+    end
     local w, n_units = check_world(now)
 
     if rec.terrain then
@@ -1363,17 +1654,18 @@ function update(dt)
             pcall(step_static_snapshot)
         end
 
-        if now >= rec.next_tick then
+        if not rec.tick_job and now >= rec.next_tick then
             rec.next_tick = now + (1.0 / TICK_HZ)
-            pcall(record_tick, w, now, cx, cy, cz, fx, fy, fz)
+            pcall(start_tick_job, w, now, cx, cy, cz, fx, fy, fz)
+        end
+        if rec.tick_job then
+            pcall(step_tick_job, w)
         end
 
         local elapsed = floor(now - rec.start_t)
         local mins = floor(elapsed / 60)
         local secs = elapsed % 60
-        local mb = rec.bytes / (1024 * 1024)
-        local banner = fmt('REC %02d:%02d | %dU (%dB) | %.1fMS | %.1fMB',
-            mins, secs, rec.last_units, rec.last_boned, rec.last_tick_ms, mb)
+        local banner = fmt('REC %02d:%02d', mins, secs)
         pcall(draw_toast, w, banner, true)
     elseif w and n_units >= 1000 and rec.terrain then
         pcall(draw_toast, w, 'CAPTURING TOP-DOWN TERRAIN...', false)
@@ -1384,7 +1676,7 @@ function update(dt)
     end
 end
 
-return {
+local rec_mod = {
     toggle = function(w)
         local now = clock()
         local ww, n_units = check_world(now)
@@ -1430,3 +1722,5 @@ return {
         return rec.notice or 'STOPPED'
     end,
 }
+
+return rec_mod
