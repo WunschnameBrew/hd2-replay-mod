@@ -21,14 +21,14 @@ Complete install, recording, build, playback, and uninstall instructions for Win
 1. Open Windows Command Prompt (`cmd.exe`) inside the `HD2ReplayMod` folder.
 2. Deploy the hot-reload loader (`9ba626afa44a3aa3.patch_0`):
    ```cmd
-   loader\deploy_loader.bat
+   deploy_loader.bat
    ```
    - `deploy_loader.bat` auto-detects `Helldivers 2\data` via your Steam Registry / `libraryfolders.vdf`.
    - If your game is in a custom folder, pass the `data` path explicitly:
      ```cmd
-     loader\deploy_loader.bat "D:\SteamLibrary\steamapps\common\Helldivers 2\data"
+     deploy_loader.bat "D:\SteamLibrary\steamapps\common\Helldivers 2\data"
      ```
-3. Keep the `HD2ReplayMod` folder where it is on disk (`patch_0` loads `replay\player.lua` and `replay\recorder.lua` directly from this folder at runtime). If you move the folder later, re-run `loader\deploy_loader.bat`.
+3. Keep the `HD2ReplayMod` folder where it is on disk (`patch_0` loads `replay\player.lua` and `replay\recorder.lua` directly from this folder at runtime). If you move the folder later, re-run `deploy_loader.bat`.
 
 ---
 
@@ -50,22 +50,22 @@ After recording (you can leave the game closed while building):
 
 1. In `cmd.exe` inside `HD2ReplayMod`:
    ```cmd
-   replay\build_replay.bat
+   build_replay.bat
    ```
 2. This builds `%LOCALAPPDATA%\hd2dumps\replay_<timestamp>.hd2i` (fast stream index), reconstructs the 3x3 tiled 3D terrain mesh + texture, packs recorded units and map geometry into `Helldivers 2\data\9ba626afa44a3aa3.patch_1`, and runs an `OOB=0` audit.
 
 ### Useful flags
 - Custom game path:
   ```cmd
-  replay\build_replay.bat --game-data "D:\SteamLibrary\steamapps\common\Helldivers 2\data"
+  build_replay.bat --game-data "D:\SteamLibrary\steamapps\common\Helldivers 2\data"
   ```
-- Lower GPU boot budget for 8 GB VRAM cards (default `1000` MB; skips extra distant props if needed):
+- Optional GPU boot cap for 8 GB VRAM cards (default `0` = unlimited; pass e.g. `650` to skip extra distant props if needed):
   ```cmd
-  replay\build_replay.bat --max-gpu-mb 650
+  build_replay.bat --max-gpu-mb 650
   ```
 - Rebuild only terrain into `patch_2` for quick terrain testing:
   ```cmd
-  replay\build_replay.bat --terrain-only
+  build_replay.bat --terrain-only
   ```
 
 ---
@@ -74,7 +74,7 @@ After recording (you can leave the game closed while building):
 
 **Recommended setup & current test scope:**
 - **Tested on open-terrain Automaton (Bot) planets only.** Other factions (Terminids, Illuminate), city maps, and caves are not tested yet.
-- **Run playback on the Super Destroyer** (in-game orbital/Ship Theater stage gives clean space framing without mission AI or combat interference). Note: lighting currently depends on the planet the Destroyer is orbiting.
+- **Run playback on the Super Destroyer** (in-game orbital/Ship Theater stage gives clean space framing without mission AI or combat interference). Theater spawns a built-in 4-light omni canopy (`F11` to adjust brightness), though skyboxes and directional sun/shadows still come from the planet the Destroyer is orbiting.
 - **Turn off the in-game HUD** in Helldivers 2 **Settings -> HUD** while watching for a clean cinematic view.
 
 **Controls:**
@@ -89,7 +89,8 @@ After recording (you can leave the game closed while building):
 - **`Left / Right`** - Rewind -3s / Skip +3s (hold to scrub).
 - **`Up / Down`** - Cycle playback speed (`0.25x`, `0.50x`, `1.00x`, `2.00x`).
 - **`F10`** - Toggle static map props (`ON` / `OFF`, takes effect on next `F7`).
-- **`F6`** - Hot-reload `replay\player.lua` (and `recorder.lua` if loaded) from disk without restarting the game.
+- **`F11`** - Cycle Theater light brightness (`DAY` / `BRIGHT` / `HIGH` / `SOFT` / `DIM` / `OFF`).
+- **`F6`** - Hot-reload `replay\player.lua` and its `replay\player\` submodules (plus `recorder.lua` if loaded) from disk without restarting the game.
 
 ---
 
@@ -98,7 +99,7 @@ After recording (you can leave the game closed while building):
 To cleanly remove `patch_0`, `patch_1`, and `patch_2` (plus `.stream` and `.gpu_resources` sidecars) from `Helldivers 2\data`:
 
 ```cmd
-loader\uninstall.bat
+uninstall.bat
 ```
 (Or pass your custom `Helldivers 2\data` path as argument 1.)
 
@@ -118,6 +119,8 @@ All recordings, captures, and logs live in `%LOCALAPPDATA%\hd2dumps\`:
 - `build_replay_log.txt` - Full output of the last `build_replay.bat` run.
 
 **Common issues:**
-- **Game updated and `build_replay.bat` errors or spawns wrong meshes:** Delete `%LOCALAPPDATA%\hd2dumps\hd2_archive_index_v1.pkl` and re-run `replay\build_replay.bat` so it re-indexes the updated game archives.
+- **Game updated and `build_replay.bat` errors or spawns wrong meshes:** Delete `%LOCALAPPDATA%\hd2dumps\hd2_archive_index_v1.pkl` and re-run `build_replay.bat` so it re-indexes the updated game archives.
 - **`F12` didn't start recording:** Check `%LOCALAPPDATA%\hd2dumps\loader.log`, and make sure you pressed `F12` after dropping onto a mission (`>= 1000` world units).
-- **Nothing spawns or terrain is missing on `F7`:** Verify `replay\build_replay.bat` completed with `Audit PASS ... OOB=0` **before** launching the game (Stingray only mounts `patch_1` on game boot).
+- **Nothing spawns or terrain is missing on `F7`:** Verify `build_replay.bat` completed with `Audit PASS ... OOB=0` **before** launching the game (Stingray only mounts `patch_1` on game boot).
+
+For code structure, module ownership, and Stingray Lua invariants, see [docs/ARCHITECTURE.md](ARCHITECTURE.md) and [replay/player/README.md](../replay/player/README.md).
