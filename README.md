@@ -13,6 +13,8 @@ Record Helldivers 2 missions and play them back in 3D inside the game with a fre
 
 ![Front-facing squad free-cam in Ship Theater](docs/screenshots/image2.jpg)
 
+https://github.com/user-attachments/assets/0bf4e812-6171-4ee5-acf0-02d15ef89c00
+
 ## AI Disclosure
 
 Fully vibe-coded. Not one line is from me. I do run every test myself before release, whatever that is worth. Bugs are expected and I definitely don't take responsibility for your account getting flagged or worse. This is a mod for entertainment purposes only and should be used at your own risk.
