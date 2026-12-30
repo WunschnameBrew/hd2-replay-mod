@@ -598,11 +598,18 @@ local function destroy_puppet(w, p)
         if ok_a and alive then pcall(world_api.destroy_unit, w, h) end
     end
     if p.attachments then
+        local has_unlink = (type(world_api.unlink_unit) == 'function')
         for j = 1, #p.attachments do
-            local ah = p.attachments[j].handle
+            local att = p.attachments[j]
+            local ah = att.handle
             if ah then
                 local ok_aa, aalive = pcall(unit_api.alive, ah)
-                if ok_aa and aalive then pcall(world_api.destroy_unit, w, ah) end
+                if ok_aa and aalive then
+                    if att.linked and has_unlink then
+                        pcall(world_api.unlink_unit, w, ah)
+                    end
+                    pcall(world_api.destroy_unit, w, ah)
+                end
             end
         end
     end
@@ -1096,7 +1103,7 @@ local function spawn_puppet_for_unit(w, u, rx, ry, rz, qx, qy, qz, qw)
                 local matched = 0
                 local has_hips, has_spine1, has_chest, has_head, has_cape = false, false, false, false, false
                 local spine1_j, chest_j, head_j = nil, nil, nil
-                local att_cape_node, att_cape3_node = nil, nil
+                local att_chest_node, att_cape_node, att_cape2_node, att_cape3_node = nil, nil, nil, nil
                 for j = 1, n_bones do
                     local bn = u.rig.names[j]
                     local ok_hn, has_n = pcall(unit_api.has_node, ah, bn)
@@ -1111,11 +1118,13 @@ local function spawn_puppet_for_unit(w, u, rx, ry, rz, qx, qy, qz, qw)
                                 if node_ids[j] and not spine1_j then spine1_j = j end
                             elseif bn == 'chest' then
                                 has_chest = true
+                                att_chest_node = ni
                                 if node_ids[j] and not chest_j then chest_j = j end
                             elseif bn == 'head' then
                                 has_head = true
                                 if node_ids[j] and not head_j then head_j = j end
                             elseif bn == 'cape1' then has_cape = true; att_cape_node = ni
+                            elseif bn == 'cape2' then att_cape2_node = ni
                             elseif bn == 'cape3' then att_cape3_node = ni
                             end
                         else
@@ -1227,10 +1236,94 @@ local function spawn_puppet_for_unit(w, u, rx, ry, rz, qx, qy, qz, qw)
                     end
                     plog(fmt('CAPE_MESHES %s sgi=%d nm=%d: %s', ahash, nsg, nm, concat(mparts, ' ')))
                 end
+                local linked = false
+                if S.World and type(S.World.link_unit) == 'function' then
+                    local ok_lnk = pcall(S.World.link_unit, w, ah, 1, h, 1)
+                    if ok_lnk then
+                        linked = true
+                        pcall(unit_api.set_local_position, ah, 1, S.Vector3(0, 0, 0))
+                        pcall(unit_api.set_local_rotation, ah, 1, S.Quaternion.from_elements(0, 0, 0, 1))
+                    end
+                end
+                local cape_cloth_node, cape_cloth_pni = nil, nil
+                local cloth_uses_chest = false
+                local cloth_rx, cloth_ry, cloth_rz = 0, 0, 0
+                local cloth_qx, cloth_qy, cloth_qz, cloth_qw = 0, 0, 0, 1
+                if has_cape and S.Mesh and type(unit_api.num_meshes) == 'function'
+                    and type(unit_api.mesh) == 'function'
+                    and type(S.Mesh.node) == 'function'
+                    and type(unit_api.scene_graph_parent) == 'function' then
+                    local ok_nm, nm = pcall(unit_api.num_meshes, ah)
+                    if ok_nm and type(nm) == 'number' and nm > 0 then
+                        for mi = 1, nm do
+                            local ok_m, m = pcall(unit_api.mesh, ah, mi)
+                            if ok_m and m then
+                                local ok_mn, mn = pcall(S.Mesh.node, m)
+                                if ok_mn and type(mn) == 'number' then
+                                    local ok_mp, mp = pcall(unit_api.scene_graph_parent, ah, mn)
+                                    if ok_mp and type(mp) == 'number' and mp > 1
+                                        and mp ~= att_cape_node and mp ~= att_cape2_node then
+                                        cape_cloth_node = mp
+                                        break
+                                    end
+                                end
+                            end
+                        end
+                    end
+                    if cape_cloth_node then
+                        local ok_cp, cpi = pcall(unit_api.scene_graph_parent, ah, cape_cloth_node)
+                        cape_cloth_pni = (ok_cp and type(cpi) == 'number' and cpi >= 1) and cpi or 1
+                        if S.World and type(S.World.update_unit) == 'function' then
+                            pcall(S.World.update_unit, w, ah)
+                        end
+                        local ref_ani = att_cape_node or att_chest_node
+                        cloth_uses_chest = (att_cape_node == nil)
+                        local m4_api = S.Matrix4x4
+                        if ref_ani and m4_api and type(m4_api.inverse) == 'function' and type(m4_api.transform) == 'function' then
+                            local ok_rp, rpose = pcall(unit_api.world_pose, ah, ref_ani)
+                            local ok_cp2, cwp = pcall(unit_api.world_position, ah, cape_cloth_node)
+                            local ok_rr, rrot = pcall(unit_api.world_rotation, ah, ref_ani)
+                            local ok_cr, crot = pcall(unit_api.world_rotation, ah, cape_cloth_node)
+                            if ok_rp and rpose and ok_cp2 and cwp and ok_rr and rrot and ok_cr and crot then
+                                local ok_inv, rinv = pcall(m4_api.inverse, rpose)
+                                if ok_inv and rinv then
+                                    local ok_rel, rel_p = pcall(m4_api.transform, rinv, cwp)
+                                    if ok_rel and rel_p then
+                                        local tx, ty, tz = S.Vector3.to_elements(rel_p)
+                                        if type(tx) == 'number' then
+                                            cloth_rx, cloth_ry, cloth_rz = tx, ty, tz
+                                        end
+                                    end
+                                end
+                                local rqx, rqy, rqz, rqw = S.Quaternion.to_elements(rrot)
+                                local cqx, cqy, cqz, cqw = S.Quaternion.to_elements(crot)
+                                if type(rqx) == 'number' and type(cqx) == 'number' then
+                                    local ix, iy, iz, iw = -rqx, -rqy, -rqz, rqw
+                                    cloth_qx = iw * cqx + ix * cqw + iy * cqz - iz * cqy
+                                    cloth_qy = iw * cqy - ix * cqz + iy * cqw + iz * cqx
+                                    cloth_qz = iw * cqz + ix * cqy - iy * cqx + iz * cqw
+                                    cloth_qw = iw * cqw - ix * cqx - iy * cqy - iz * cqz
+                                end
+                                if not play.diag_logged['cape_cloth_' .. ahash] then
+                                    play.diag_logged['cape_cloth_' .. ahash] = true
+                                    plog(fmt('CAPE_CLOTH_BIND %s node=%d p=%d ref=%d rpos=(%.3f,%.3f,%.3f) rq=(%.3f,%.3f,%.3f,%.3f)',
+                                        ahash, cape_cloth_node, cape_cloth_pni, ref_ani,
+                                        cloth_rx, cloth_ry, cloth_rz,
+                                        cloth_qx, cloth_qy, cloth_qz, cloth_qw))
+                                end
+                            end
+                        end
+                    end
+                end
                 att_list[#att_list + 1] = {
                     handle = ah, hash = ahash, node_ids = a_nodes,
                     top_j = top_j, top_ani = top_ani, top_hni = top_hni, top_pni = top_pni,
                     has_cape = has_cape, cape_node = att_cape_node, cape3_node = att_cape3_node,
+                    linked = linked,
+                    cape_cloth_node = cape_cloth_node, cape_cloth_pni = cape_cloth_pni,
+                    cloth_uses_chest = cloth_uses_chest,
+                    cloth_rx = cloth_rx, cloth_ry = cloth_ry, cloth_rz = cloth_rz,
+                    cloth_qx = cloth_qx, cloth_qy = cloth_qy, cloth_qz = cloth_qz, cloth_qw = cloth_qw,
                 }
                 att_spawned = att_spawned + 1
             end
@@ -1451,8 +1544,24 @@ local function start_replay(w, now, anchor_mode)
         end
         local ax = ax_rec + ox
         local ay = ay_rec + oy
+        local has_bounds = (tmeta ~= nil and (tmeta.nx or 0) > 1 and (tmeta.ny or 0) > 1 and (tmeta.step or 0) > 0)
+        local bx0, bx1, by0, by1 = 0, 0, 0, 0
+        if has_bounds then
+            bx0 = tmeta.ox - 5
+            bx1 = tmeta.ox + (tmeta.nx - 1) * tmeta.step + 5
+            by0 = tmeta.oy - 5
+            by1 = tmeta.oy + (tmeta.ny - 1) * tmeta.step + 5
+        end
         local s_list = {}
-        for i = 1, #data.statics do s_list[i] = data.statics[i] end
+        local clipped = 0
+        for i = 1, #data.statics do
+            local sp = data.statics[i]
+            if not has_bounds or (sp[2] >= bx0 and sp[2] <= bx1 and sp[3] >= by0 and sp[3] <= by1) then
+                s_list[#s_list + 1] = sp
+            else
+                clipped = clipped + 1
+            end
+        end
         if anchor_mode == 'anchor' or anchor_mode == 'theater' then
             sort(s_list, function(a, b)
                 local da = (a[2] + ox - ax)^2 + (a[3] + oy - ay)^2
@@ -1476,7 +1585,7 @@ local function start_replay(w, now, anchor_mode)
                 end
             end
         end
-        plog(fmt('Spawned %d/%d static props.', #static_handles, #data.statics))
+        plog(fmt('Spawned %d/%d static props (%d out-of-bounds clipped).', #static_handles, #data.statics, clipped))
     end
     play.static_handles = static_handles
 
@@ -1655,6 +1764,38 @@ local function align_att_bone(unit_api, q_api, m4_api, h, h_ni, ah, a_ni, a_pni)
     return true
 end
 
+local function align_cape_cloth(unit_api, v3_api, q_api, m4_api, h, h_ref_ni, ah, cloth_ni, cloth_pni,
+    rx, ry, rz, bqx, bqy, bqz, bqw)
+    local ok_hp, hpose = pcall(unit_api.world_pose, h, h_ref_ni)
+    local ok_hr, hrot = pcall(unit_api.world_rotation, h, h_ref_ni)
+    local ok_pm, pwpose = pcall(unit_api.world_pose, ah, cloth_pni)
+    local ok_pr, pwr = pcall(unit_api.world_rotation, ah, cloth_pni)
+    if not (ok_hp and hpose and ok_hr and hrot and ok_pm and pwpose and ok_pr and pwr) then
+        return false
+    end
+    local ok_twp, twp = pcall(m4_api.transform, hpose, v3_api(rx, ry, rz))
+    if not (ok_twp and twp) then return false end
+    local ok_inv, pinv = pcall(m4_api.inverse, pwpose)
+    if not (ok_inv and pinv) then return false end
+    local ok_lp, lpos = pcall(m4_api.transform, pinv, twp)
+    if not (ok_lp and lpos) then return false end
+    local hqx, hqy, hqz, hqw = q_api.to_elements(hrot)
+    local pqx, pqy, pqz, pqw = q_api.to_elements(pwr)
+    if type(hqx) ~= 'number' or type(pqx) ~= 'number' then return false end
+    local tqx = hqw * bqx + hqx * bqw + hqy * bqz - hqz * bqy
+    local tqy = hqw * bqy - hqx * bqz + hqy * bqw + hqz * bqx
+    local tqz = hqw * bqz + hqx * bqy - hqy * bqx + hqz * bqw
+    local tqw = hqw * bqw - hqx * bqx - hqy * bqy - hqz * bqz
+    local ix, iy, iz, iw = -pqx, -pqy, -pqz, pqw
+    local lx = iw * tqx + ix * tqw + iy * tqz - iz * tqy
+    local ly = iw * tqy - ix * tqz + iy * tqw + iz * tqx
+    local lz = iw * tqz + ix * tqy - iy * tqx + iz * tqw
+    local lw = iw * tqw - ix * tqx - iy * tqy - iz * tqz
+    pcall(unit_api.set_local_position, ah, cloth_ni, lpos)
+    pcall(unit_api.set_local_rotation, ah, cloth_ni, q_api.from_elements(lx, ly, lz, lw))
+    return true
+end
+
 local function apply_puppet_pose(ctx, p, t, just_unhid, rx, ry, rz, qx, qy, qz, qw, rrot,
     p0, p1, r0, r1, interp, a)
     local h, u, atts = p.handle, p.u, p.attachments
@@ -1759,11 +1900,13 @@ local function apply_puppet_pose(ctx, p, t, just_unhid, rx, ry, rz, qx, qy, qz, 
             local ah = att.handle
             local ok_aa, aalive = pcall(unit_api.alive, ah)
             if ok_aa and aalive then
-                if not pcall(set_pos_fn, ah, 1, rpos) then
-                    pcall(unit_api.set_local_position, ah, 1, rpos)
-                end
-                if not pcall(set_rot_fn, ah, 1, rrot) then
-                    pcall(unit_api.set_local_rotation, ah, 1, rrot)
+                if not att.linked then
+                    if not pcall(set_pos_fn, ah, 1, rpos) then
+                        pcall(unit_api.set_local_position, ah, 1, rpos)
+                    end
+                    if not pcall(set_rot_fn, ah, 1, rrot) then
+                        pcall(unit_api.set_local_rotation, ah, 1, rrot)
+                    end
                 end
                 if bpos_cache then
                     for j = 1, p.n_pos do
@@ -1812,6 +1955,17 @@ local function apply_puppet_pose(ctx, p, t, just_unhid, rx, ry, rz, qx, qy, qz, 
                     end
                 else
                     if has_upd then pcall(world_api.update_unit, ctx.w, ah) end
+                end
+                if att.cape_cloth_node and att.cape_cloth_pni and m4_api
+                    and type(m4_api.inverse) == 'function' and type(m4_api.transform) == 'function' then
+                    local h_ref_ni = att.cloth_uses_chest and p.chest_node or p.cape_node
+                    if h_ref_ni then
+                        align_cape_cloth(unit_api, v3_api, q_api, m4_api, h, h_ref_ni, ah,
+                            att.cape_cloth_node, att.cape_cloth_pni,
+                            att.cloth_rx, att.cloth_ry, att.cloth_rz,
+                            att.cloth_qx, att.cloth_qy, att.cloth_qz, att.cloth_qw)
+                        if has_upd then pcall(world_api.update_unit, ctx.w, ah) end
+                    end
                 end
                 if att.has_cape and att.cape_node then
                     local need_stand = not play.diag_logged['cape_stand_' .. att.hash]
@@ -1898,11 +2052,12 @@ local function update_puppet(ctx, p, t)
             pcall(ctx.set_pos_fn, h, 1, hide_pos)
             if atts then
                 for ai = 1, #atts do
-                    local ah = atts[ai].handle
+                    local att = atts[ai]
+                    local ah = att.handle
                     local ok_aa, aalive = pcall(unit_api.alive, ah)
                     if ok_aa and aalive then
                         if ctx.has_vis then pcall(unit_api.set_unit_visibility, ah, false) end
-                        pcall(ctx.set_pos_fn, ah, 1, hide_pos)
+                        if not att.linked then pcall(ctx.set_pos_fn, ah, 1, hide_pos) end
                     end
                 end
             end

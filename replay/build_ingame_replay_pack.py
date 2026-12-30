@@ -291,13 +291,14 @@ def sample_topdown_z(shot, w, h, vals, wx, wy, min_z, max_z):
     return az - d_est
 
 
-def _build_bare_height_grid_np(bare_shot, height_entries, grid_n, radius):
+def _build_bare_height_grid_np(bare_shot, height_entries, grid_n, radius, cx=0.0, cy=0.0):
     drz = bare_shot["drz"]
     max_z = drz + 180.0
     min_z = drz - 250.0
     step = (2.0 * radius) / (grid_n - 1)
-    coords = np.linspace(-radius, radius, grid_n, dtype=np.float64)
-    wx2, wy2 = np.meshgrid(coords, coords, indexing="xy")
+    x_coords = np.linspace(cx - radius, cx + radius, grid_n, dtype=np.float64)
+    y_coords = np.linspace(cy - radius, cy + radius, grid_n, dtype=np.float64)
+    wx2, wy2 = np.meshgrid(x_coords, y_coords, indexing="xy")
     z_best = np.full((grid_n, grid_n), np.inf, dtype=np.float64)
 
     for shot, dw, dh, dvals in height_entries:
@@ -411,14 +412,16 @@ def _build_bare_height_grid_np(bare_shot, height_entries, grid_n, radius):
     return filled.ravel(), z_ocean, step, hits, repaired
 
 
-def build_bare_height_grid(bare_shot, height_entries, grid_n, radius):
+def build_bare_height_grid(bare_shot, height_entries, grid_n, radius, cx=0.0, cy=0.0):
     if _use_np():
-        return _build_bare_height_grid_np(bare_shot, height_entries, grid_n, radius)
+        return _build_bare_height_grid_np(bare_shot, height_entries, grid_n, radius, cx=cx, cy=cy)
     drz = bare_shot["drz"]
     max_z = drz + 180.0
     min_z = drz - 250.0
     grid = [None] * (grid_n * grid_n)
     step = (2.0 * radius) / (grid_n - 1)
+    ox = cx - radius
+    oy = cy - radius
     hist_bins = {}
     hits = 0
 
@@ -440,11 +443,11 @@ def build_bare_height_grid(bare_shot, height_entries, grid_n, radius):
         ))
 
     for gy in range(grid_n):
-        wy = -radius + gy * step
+        wy = oy + gy * step
         row = gy * grid_n
         row_cands = [p for p in prep if p[9] <= wy <= p[10]]
         for gx in range(grid_n):
-            wx = -radius + gx * step
+            wx = ox + gx * step
             # Evaluate all covering shots and take min-Z to reject perspective cliff occlusion.
             z_best = None
             for shot, dw, dh, dvals, ax, ay, az, x0b, x1b, _, _, cx_off, cy_off, sx, sy, d_init, wm1, hm1 in row_cands:
@@ -624,23 +627,25 @@ def _downsample_rgba_2x2(src, cur_w, cur_h):
 
 def _build_terrain_rgba_bounds_np(
     tex_size, x_min, x_max, y_min, y_max, radius, z_grid, grid_n, color_entries,
-    z_ocean=None, color_space="linear", use_mips=False
+    z_ocean=None, color_space="linear", use_mips=False, cx=0.0, cy=0.0
 ):
     z2 = np.asarray(z_grid, dtype=np.float64).reshape(grid_n, grid_n)
     inv_span_x = (x_max - x_min) / (tex_size - 1)
     inv_span_y = (y_max - y_min) / (tex_size - 1)
     gm1 = grid_n - 1
     grid_scale = gm1 / (2.0 * radius)
+    ox = cx - radius
+    oy = cy - radius
 
     wx_1d = x_min + np.arange(tex_size, dtype=np.float64) * inv_span_x
     wy_1d = y_max - np.arange(tex_size, dtype=np.float64) * inv_span_y
 
-    fx_g = (wx_1d + radius) * grid_scale
+    fx_g = (wx_1d - ox) * grid_scale
     gx0 = np.clip(np.floor(fx_g).astype(np.int32), 0, gm1)
     gx1 = np.minimum(gx0 + 1, gm1)
     gtx = np.clip(fx_g - gx0, 0.0, 1.0)[None, :]
 
-    fy_g = (wy_1d + radius) * grid_scale
+    fy_g = (wy_1d - oy) * grid_scale
     gy0 = np.clip(np.floor(fy_g).astype(np.int32), 0, gm1)
     gy1 = np.minimum(gy0 + 1, gm1)
     gty = np.clip(fy_g - gy0, 0.0, 1.0)[:, None]
@@ -798,7 +803,7 @@ def _build_terrain_rgba_bounds_np(
 
 def build_terrain_rgba_bounds(
     tex_size, x_min, x_max, y_min, y_max, radius, z_grid, grid_n, color_entries,
-    z_ocean=None, color_space="linear", use_mips=False
+    z_ocean=None, color_space="linear", use_mips=False, cx=0.0, cy=0.0
 ):
     """Sample gbuffer0 linear BGRA into RGBA8 buffer for world rectangle [x_min..x_max, y_min..y_max].
 
@@ -807,13 +812,15 @@ def build_terrain_rgba_bounds(
     if _use_np():
         return _build_terrain_rgba_bounds_np(
             tex_size, x_min, x_max, y_min, y_max, radius, z_grid, grid_n, color_entries,
-            z_ocean=z_ocean, color_space=color_space, use_mips=use_mips,
+            z_ocean=z_ocean, color_space=color_space, use_mips=use_mips, cx=cx, cy=cy,
         )
     top_linear = bytearray(tex_size * tex_size * 4)
     inv_span_x = (x_max - x_min) / (tex_size - 1)
     inv_span_y = (y_max - y_min) / (tex_size - 1)
     gm1 = grid_n - 1
     grid_scale = gm1 / (2.0 * radius)
+    ox = cx - radius
+    oy = cy - radius
 
     prep_entries = []
     for shot, w, h, tan_x, tan_y, depth, gb0 in color_entries:
@@ -835,7 +842,7 @@ def build_terrain_rgba_bounds(
     oi = 0
     for ty in range(tex_size):
         wy = y_max - ty * inv_span_y
-        fy_g = (wy + radius) * grid_scale
+        fy_g = (wy - oy) * grid_scale
         gy0 = int(fy_g)
         if gy0 < 0:
             gy0 = 0
@@ -852,7 +859,7 @@ def build_terrain_rgba_bounds(
 
         for tx in range(tex_size):
             wx = x_min + tx * inv_span_x
-            fx_g = (wx + radius) * grid_scale
+            fx_g = (wx - ox) * grid_scale
             gx0 = int(fx_g)
             if gx0 < 0:
                 gx0 = 0
@@ -1079,17 +1086,18 @@ def _build_cloned_terrain_material(base_mat, tex_id):
     return (bytes(mba), b"", b"")
 
 
-def compute_full_grid_normals(z_grid, full_n, radius, drx, dry, drz):
+def compute_full_grid_normals(z_grid, full_n, radius, drx, dry, drz, cx=0.0, cy=0.0):
     """Compute diver-relative positions and smooth packed normals on the full heightmap."""
     step = (2.0 * radius) / (full_n - 1)
-    ox = -radius
-    oy = -radius
+    ox = cx - radius
+    oy = cy - radius
 
     if _use_np():
         z2 = np.asarray(z_grid, dtype=np.float64).reshape(full_n, full_n)
-        coords = np.linspace(-radius, radius, full_n, dtype=np.float64)
-        wx = (coords[None, :] - drx)
-        wy = (coords[:, None] - dry)
+        x_coords = np.linspace(cx - radius, cx + radius, full_n, dtype=np.float64)
+        y_coords = np.linspace(cy - radius, cy + radius, full_n, dtype=np.float64)
+        wx = (x_coords[None, :] - drx)
+        wy = (y_coords[:, None] - dry)
         wz = z2 - drz
         min_wz = float(wz.min())
         max_wz = float(wz.max())
@@ -1210,15 +1218,18 @@ def build_tile_index_buffer(tile_grid):
 
 def build_custom_terrain_tiles(
     dd, bare_shot, mesh_z_grid, tiles, tile_grid, radius, tile_tex_size, color_entries,
-    source_tag, z_ocean=None, color_space="linear", use_mips=False, color_z_grid=None
+    source_tag, z_ocean=None, color_space="linear", use_mips=False, color_z_grid=None,
+    cx=0.0, cy=0.0
 ):
     """Build seamless tiles x tiles terrain units, materials, and textures."""
     if color_z_grid is None:
         color_z_grid = mesh_z_grid
     drx, dry, drz = bare_shot["drx"], bare_shot["dry"], bare_shot["drz"]
     full_n = tiles * (tile_grid - 1) + 1
+    ox = cx - radius
+    oy = cy - radius
     positions, packed_nrms, step, min_wz, max_wz = compute_full_grid_normals(
-        mesh_z_grid, full_n, radius, drx, dry, drz
+        mesh_z_grid, full_n, radius, drx, dry, drz, cx=cx, cy=cy
     )
 
     ibuf, tile_ni = build_tile_index_buffer(tile_grid)
@@ -1243,12 +1254,12 @@ def build_custom_terrain_tiles(
 
     for ty in range(tiles):
         iy0 = ty * (tile_grid - 1)
-        y_min = -radius + iy0 * step
-        y_max = -radius + (iy0 + tile_grid - 1) * step
+        y_min = oy + iy0 * step
+        y_max = oy + (iy0 + tile_grid - 1) * step
         for tx in range(tiles):
             ix0 = tx * (tile_grid - 1)
-            x_min = -radius + ix0 * step
-            x_max = -radius + (ix0 + tile_grid - 1) * step
+            x_min = ox + ix0 * step
+            x_max = ox + (ix0 + tile_grid - 1) * step
 
             if tiles == 1:
                 uid = TERRAIN_MESH_UNIT_ID
@@ -1318,7 +1329,7 @@ def build_custom_terrain_tiles(
             tex_gpu, num_mips, dxgi, tile_prev = build_terrain_rgba_bounds(
                 tile_tex_size, x_min, x_max, y_min, y_max, radius,
                 color_z_grid, full_n, color_entries,
-                z_ocean=z_ocean, color_space=color_space, use_mips=use_mips,
+                z_ocean=z_ocean, color_space=color_space, use_mips=use_mips, cx=cx, cy=cy,
             )
             overrides[(tid, brp.TYPE_TEXTURE)] = (
                 make_rgba8_texture_header(tile_tex_size, tile_tex_size, num_mips=num_mips, dxgi=dxgi),
@@ -1350,7 +1361,7 @@ def build_custom_terrain_tiles(
 
     meta = {
         "ref_x": drx, "ref_y": dry, "ref_z": drz,
-        "ox": -radius, "oy": -radius, "step": step,
+        "ox": ox, "oy": oy, "step": step,
         "nx": full_n, "ny": full_n,
         "min_z": min_wz + drz, "max_z": max_wz + drz,
         "nv": tile_nv * tiles * tiles, "ni": tile_ni * tiles * tiles,
@@ -1391,10 +1402,11 @@ def pick_replay_file(dump_dir, explicit_path):
     return replays[0][1]
 
 
-def _parse_replay_hashes_detail(replay_path):
+def _parse_replay_hashes_detail(replay_path, bounds=None):
     """Collect spawn unit hashes, proximity-prioritized static hashes, and instance counts.
 
     Accepts either a raw .hd2r recording or a compact .hd2i sidecar index.
+    When bounds=(x0, x1, y0, y1) is set, static props outside that box are ignored.
     """
     spawns, raw_statics = [], []
     seen_sp = set()
@@ -1467,6 +1479,8 @@ def _parse_replay_hashes_detail(replay_path):
     for h, sx, sy in raw_statics:
         if h in seen_sp:
             continue
+        if bounds is not None and (sx < bounds[0] or sx > bounds[1] or sy < bounds[2] or sy > bounds[3]):
+            continue
         if anchor_xy is not None:
             dx = sx - anchor_xy[0]
             dy = sy - anchor_xy[1]
@@ -1495,9 +1509,9 @@ def _parse_replay_hashes_detail(replay_path):
     return spawns, statics, counts
 
 
-def parse_replay_hashes(replay_path):
+def parse_replay_hashes(replay_path, bounds=None):
     """Collect spawn unit hashes and proximity-prioritized static prop hashes."""
-    spawns, statics, _ = _parse_replay_hashes_detail(replay_path)
+    spawns, statics, _ = _parse_replay_hashes_detail(replay_path, bounds=bounds)
     return spawns, statics
 
 
@@ -1562,6 +1576,92 @@ def write_replay_stream_index(replay_path):
 
     os.replace(tmp_path, idx_path)
     return idx_path, tick_count, max_t
+
+
+def compute_played_bounds(idx_path, replay_path, max_radius, margin=140.0, min_radius=160.0):
+    """Find played XY bounding square from sampled ground diver positions in .hd2i/.hd2r."""
+    diver_ids = set()
+    offsets = []
+    with open(idx_path, "rb", buffering=1024 * 1024) as f:
+        for line in f:
+            if line.startswith(b"SPAWN|"):
+                parts = line.rstrip(b"\r\n").split(b"|")
+                if len(parts) >= 6 and (parts[3] == b"4d1c334d294dfa97" or parts[5] == b"1"):
+                    try:
+                        diver_ids.add(int(parts[2]))
+                    except ValueError:
+                        pass
+            elif line.startswith(b"IDX|"):
+                parts = line.rstrip(b"\r\n").split(b"|")
+                if len(parts) >= 4:
+                    try:
+                        offsets.append((int(parts[2]), int(parts[3])))
+                    except ValueError:
+                        pass
+    if not offsets:
+        return 0.0, 0.0, max_radius, 0
+
+    step_i = max(1, len(offsets) // 120)
+    sampled = offsets[::step_i]
+    d_min_x = d_min_y = a_min_x = a_min_y = 1e18
+    d_max_x = d_max_y = a_max_x = a_max_y = -1e18
+    d_found = a_found = 0
+    xy_lim = max(750.0, max_radius * 1.1)
+    with open(replay_path, "rb", buffering=1024 * 1024) as rf:
+        for off, ln in sampled:
+            rf.seek(off)
+            raw = rf.read(ln).decode("ascii", "replace")
+            if not raw.startswith("T|"):
+                continue
+            b1 = raw.find("|", 2)
+            if b1 == -1:
+                continue
+            payload = raw[b1 + 1:].strip()
+            if not payload:
+                continue
+            for ublk in payload.split(";"):
+                c1 = ublk.find(",")
+                c2 = ublk.find(",", c1 + 1) if c1 != -1 else -1
+                c3 = ublk.find(",", c2 + 1) if c2 != -1 else -1
+                c4 = ublk.find(",", c3 + 1) if c3 != -1 else -1
+                if c4 == -1:
+                    continue
+                try:
+                    uid = int(ublk[:c1])
+                    ux = float(ublk[c1 + 1:c2])
+                    uy = float(ublk[c2 + 1:c3])
+                    uz = float(ublk[c3 + 1:c4])
+                except ValueError:
+                    continue
+                # Skip orbital Hellpod/Destroyer staging coordinates (z > 180m).
+                if -xy_lim <= ux <= xy_lim and -xy_lim <= uy <= xy_lim and -120.0 <= uz <= 180.0:
+                    if ux < a_min_x: a_min_x = ux
+                    if ux > a_max_x: a_max_x = ux
+                    if uy < a_min_y: a_min_y = uy
+                    if uy > a_max_y: a_max_y = uy
+                    a_found += 1
+                    if uid in diver_ids:
+                        if ux < d_min_x: d_min_x = ux
+                        if ux > d_max_x: d_max_x = ux
+                        if uy < d_min_y: d_min_y = uy
+                        if uy > d_max_y: d_max_y = uy
+                        d_found += 1
+
+    if d_found > 0:
+        min_x, max_x, min_y, max_y, m = d_min_x, d_max_x, d_min_y, d_max_y, margin
+    elif a_found > 0:
+        min_x, max_x, min_y, max_y, m = a_min_x, a_max_x, a_min_y, a_max_y, 90.0
+    else:
+        return 0.0, 0.0, max_radius, 0
+
+    cx = 0.5 * (min_x + max_x)
+    cy = 0.5 * (min_y + max_y)
+    half_span = 0.5 * max(max_x - min_x, max_y - min_y)
+    r = min(max_radius, max(min_radius, half_span + m))
+    lim = max(0.0, max_radius - r)
+    cx = max(-lim, min(lim, cx))
+    cy = max(-lim, min(lim, cy))
+    return cx, cy, r, len(sampled)
 
 
 def ensure_replay_stream_index(replay_path, force=False):
@@ -2071,6 +2171,7 @@ def main():
     ap.add_argument("--dump-dir", default=default_dump)
     ap.add_argument("--replay", default=None)
     ap.add_argument("--radius", type=float, default=680.0)
+    ap.add_argument("--no-auto-bounds", action="store_true", help="Use full fixed --radius centered at (0,0) instead of auto-shrinking to played area")
     ap.add_argument("--grid", type=int, default=255, help="Per-tile vertex grid size (2..255)")
     ap.add_argument("--tiles", type=int, default=3, help="Terrain tile grid NxN (1..4, default 3 -> 763x763)")
     ap.add_argument("--tile-tex-size", type=int, default=1024, help="Texture size per tile (256..2048, default 1024)")
@@ -2174,8 +2275,15 @@ def main():
             height_entries.append((hs, hw, hh, hvals))
 
         full_n = args.tiles * (args.grid - 1) + 1
+        tcx, tcy, tradius = 0.0, 0.0, args.radius
+        if idx_info is not None and not args.no_auto_bounds:
+            tcx, tcy, tradius, n_samp = compute_played_bounds(idx_info[0], replay_path, args.radius)
+            if n_samp > 0 and tradius < args.radius:
+                gain = args.radius / tradius
+                print(f"[*] Played bounds: center=({tcx:.1f}, {tcy:.1f}) radius={tradius:.1f}m "
+                      f"(vs {args.radius:.0f}m fixed -> {gain:.2f}x sharper, {n_samp} ticks sampled)")
         raw_z_grid, z_ocean, step, hits, repaired = build_bare_height_grid(
-            bare_shot, height_entries, full_n, args.radius
+            bare_shot, height_entries, full_n, tradius, cx=tcx, cy=tcy
         )
         mesh_z_grid = apply_terrain_inset(
             raw_z_grid, full_n, step, z_ocean=z_ocean,
@@ -2214,9 +2322,10 @@ def main():
             skip_units = ship_units | brp.GIZMO_UNIT_HASHES
 
             overrides, tmeta, preview_srgb = build_custom_terrain_tiles(
-                dd, bare_shot, mesh_z_grid, args.tiles, args.grid, args.radius, tile_tex_size,
+                dd, bare_shot, mesh_z_grid, args.tiles, args.grid, tradius, tile_tex_size,
                 color_entries, f"{kind}_{bare_key}", z_ocean=z_ocean,
                 color_space=args.color_space, use_mips=args.mips, color_z_grid=raw_z_grid,
+                cx=tcx, cy=tcy,
             )
             if args.preview_png:
                 pw = args.tiles * tile_tex_size
@@ -2240,7 +2349,11 @@ def main():
             unit_aliases = []
 
             if not args.terrain_only:
-                raw_spawns, raw_statics = parse_replay_hashes(idx_info[0])
+                static_bounds = (
+                    (tcx - tradius - 5.0, tcx + tradius + 5.0, tcy - tradius - 5.0, tcy + tradius + 5.0)
+                    if tradius < args.radius else None
+                )
+                raw_spawns, raw_statics = parse_replay_hashes(idx_info[0], bounds=static_bounds)
                 spawns = [u for u in raw_spawns if u not in skip_units]
                 statics = [u for u in raw_statics if u not in skip_units and u not in BLOAT_STATIC_HASHES]
                 print(f"[*] Match units: spawns={len(raw_spawns)}->{len(spawns)} statics={len(raw_statics)}->{len(statics)}")
