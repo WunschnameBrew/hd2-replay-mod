@@ -2,6 +2,7 @@
 """Replay .hd2r / .hd2i seek indexer, hash parser, and played-area bounds calculator."""
 
 import os
+import struct
 
 
 def pick_replay_file(dump_dir, explicit_path):
@@ -27,26 +28,100 @@ def pick_replay_file(dump_dir, explicit_path):
     return replays[0][1]
 
 
+def _iter_bin_tick_roots(payload, unit_rig_counts):
+    """Yield (uid, rx, ry, rz) for root/boned records in a BIN2 tick payload."""
+    pos = 0
+    end = len(payload)
+    while pos + 5 <= end:
+        uid, uflags = struct.unpack_from("<IB", payload, pos)
+        pos += 5
+        if uflags == 2:
+            continue
+        if pos + 18 > end:
+            break
+        ix, iy, iz = struct.unpack_from("<3i", payload, pos)
+        pos += 18  # 12B root pos + 6B root rot
+        if pos > end:
+            break
+        yield uid, ix * 0.001, iy * 0.001, iz * 0.001
+        if uflags == 1:
+            n_pos, n_bones = unit_rig_counts.get(uid, (0, 0))
+            pos += (n_pos + n_bones) * 6
+
+
+def _iter_hd2r_records(rf):
+    """Yield (tag, offset, raw_or_none, bin_tuple) across ASCII and BIN2 .hd2r files."""
+    while True:
+        off = rf.tell()
+        b0 = rf.read(1)
+        if not b0:
+            break
+        if b0 == b"B":
+            hdr = rf.read(9)
+            if len(hdr) < 9:
+                break
+            frame_flags, t_ms, payload_len = struct.unpack_from("<BII", hdr, 0)
+            payload = rf.read(payload_len)
+            if len(payload) < payload_len:
+                break
+            nxt = rf.read(1)
+            if nxt and nxt != b"\n":
+                rf.seek(-1, 1)
+            yield "B", off, None, (frame_flags, t_ms, payload)
+        else:
+            rest = rf.readline()
+            yield "L", off, (b0 + rest).rstrip(b"\r\n"), None
+
+
 def _parse_replay_hashes_detail(replay_path, bounds=None):
     """Collect spawn unit hashes, proximity-prioritized static hashes, and instance counts.
 
-    Accepts either a raw .hd2r recording or a compact .hd2i sidecar index.
+    Accepts either a raw .hd2r recording (ASCII or BIN2) or a compact .hd2i sidecar index.
     When bounds=(x0, x1, y0, y1) is set, static props outside that box are ignored.
     """
     spawns, raw_statics = [], []
     seen_sp = set()
+    rig_counts = {}
+    unit_rig_counts = {}
     anchor_uid = None
+    anchor_uid_i = None
     anchor_xy = None
     fallback_xy = None
 
     with open(replay_path, "rb", buffering=4 * 1024 * 1024) as f:
-        for line in f:
-            if line.startswith(b"SPAWN|"):
-                p = line.rstrip(b"\r\n").split(b"|")
+        for kind, _, line, binfo in _iter_hd2r_records(f):
+            if kind == "B":
+                if anchor_xy is None:
+                    _, _, payload = binfo
+                    for uid, ux, uy, _ in _iter_bin_tick_roots(payload, unit_rig_counts):
+                        if fallback_xy is None:
+                            fallback_xy = (ux, uy)
+                        if anchor_uid_i is None or uid == anchor_uid_i:
+                            anchor_xy = (ux, uy)
+                            break
+                continue
+            if line.startswith(b"RIG|"):
+                p = line.split(b"|")
+                if len(p) >= 5 and len(p[1]) == 16:
+                    try:
+                        n_pos = int(p[3])
+                        n_bones = len([x for x in p[4].split(b",") if x])
+                        rig_counts[p[1]] = (n_pos, n_bones)
+                    except ValueError:
+                        pass
+            elif line.startswith(b"SPAWN|"):
+                p = line.split(b"|")
                 if len(p) >= 6 and p[5] == b"1" and anchor_uid is None:
                     anchor_uid = p[2]
+                    try:
+                        anchor_uid_i = int(p[2])
+                    except ValueError:
+                        pass
                 if len(p) >= 4 and len(p[3]) == 16:
                     try:
+                        uid_i = int(p[2])
+                        if p[3] in rig_counts:
+                            unit_rig_counts[uid_i] = rig_counts[p[3]]
                         h = int(p[3], 16)
                         if h not in seen_sp:
                             seen_sp.add(h)
@@ -54,7 +129,7 @@ def _parse_replay_hashes_detail(replay_path, bounds=None):
                     except ValueError:
                         pass
             elif line.startswith(b"ATTACH|"):
-                p = line.rstrip(b"\r\n").split(b"|")
+                p = line.split(b"|")
                 if len(p) >= 3 and len(p[2]) == 16:
                     try:
                         h = int(p[2], 16)
@@ -74,7 +149,7 @@ def _parse_replay_hashes_detail(replay_path, bounds=None):
                         except ValueError:
                             pass
             elif line.startswith(b"ANCHOR|"):
-                p = line.rstrip(b"\r\n").split(b"|")
+                p = line.split(b"|")
                 if len(p) >= 4:
                     try:
                         anchor_xy = (float(p[2]), float(p[3]))
@@ -141,11 +216,14 @@ def parse_replay_hashes(replay_path, bounds=None):
 
 
 def write_replay_stream_index(replay_path):
-    """Build compact .hd2i sidecar index (metadata + T| byte offsets) for streaming playback."""
+    """Build compact .hd2i sidecar index (metadata + tick byte offsets) for streaming playback."""
     idx_path = os.path.splitext(replay_path)[0] + ".hd2i"
     tmp_path = idx_path + ".tmp"
     meta_prefixes = (b"INIT|", b"RIG|", b"SPAWN|", b"ATTACH|", b"END|", b"STATIC|", b"STOP|")
+    rig_counts = {}
+    unit_rig_counts = {}
     anchor_uid = None
+    anchor_uid_i = None
     anchor_xyz = None
     fallback_xyz = None
     tick_count = 0
@@ -153,12 +231,24 @@ def write_replay_stream_index(replay_path):
 
     # Write to a .tmp file first and replace atomically. This prevents a partial .hd2i file on abort.
     with open(replay_path, "rb", buffering=4 * 1024 * 1024) as fin, open(tmp_path, "wb", buffering=1024 * 1024) as fout:
-        while True:
-            off = fin.tell()
-            raw = fin.readline()
-            if not raw:
-                break
-            if raw.startswith(b"T|"):
+        for kind, off, raw, binfo in _iter_hd2r_records(fin):
+            if kind == "B":
+                frame_flags, t_ms, payload = binfo
+                t_val = t_ms * 0.001
+                if t_val > max_t:
+                    max_t = t_val
+                rec_len = 10 + len(payload)
+                fout.write(f"IDX|{t_val:.3f}|{off}|{rec_len}|B|{frame_flags}\n".encode("ascii"))
+                tick_count += 1
+                if anchor_xyz is None:
+                    for uid_i, ux, uy, uz in _iter_bin_tick_roots(payload, unit_rig_counts):
+                        uid_b = str(uid_i).encode("ascii")
+                        if fallback_xyz is None:
+                            fallback_xyz = (uid_b, ux, uy, uz)
+                        if anchor_uid_i is None or uid_i == anchor_uid_i:
+                            anchor_xyz = (uid_b, ux, uy, uz)
+                            break
+            elif raw.startswith(b"T|"):
                 bar = raw.find(b"|", 2)
                 if bar != -1:
                     t_bytes = raw[2:bar]
@@ -168,11 +258,10 @@ def write_replay_stream_index(replay_path):
                             max_t = t_val
                     except ValueError:
                         continue
-                    stripped = raw.rstrip(b"\r\n")
-                    fout.write(b"IDX|" + t_bytes + f"|{off}|{len(stripped)}\n".encode("ascii"))
+                    fout.write(b"IDX|" + t_bytes + f"|{off}|{len(raw)}\n".encode("ascii"))
                     tick_count += 1
                     if anchor_xyz is None:
-                        for item in stripped[bar + 1:].split(b";"):
+                        for item in raw[bar + 1:].split(b";"):
                             parts = item.split(b",", 4)
                             if len(parts) >= 4:
                                 try:
@@ -188,12 +277,27 @@ def write_replay_stream_index(replay_path):
                                 except ValueError:
                                     pass
             elif raw.startswith(meta_prefixes):
-                stripped = raw.rstrip(b"\r\n")
-                if raw.startswith(b"SPAWN|") and anchor_uid is None:
-                    p = stripped.split(b"|")
-                    if len(p) >= 6 and p[5] == b"1":
+                if raw.startswith(b"RIG|"):
+                    p = raw.split(b"|")
+                    if len(p) >= 5 and len(p[1]) == 16:
+                        try:
+                            rig_counts[p[1]] = (int(p[3]), len([x for x in p[4].split(b",") if x]))
+                        except ValueError:
+                            pass
+                elif raw.startswith(b"SPAWN|"):
+                    p = raw.split(b"|")
+                    if len(p) >= 6 and p[5] == b"1" and anchor_uid is None:
                         anchor_uid = p[2]
-                fout.write(stripped + b"\n")
+                        try:
+                            anchor_uid_i = int(p[2])
+                        except ValueError:
+                            pass
+                    if len(p) >= 4 and p[3] in rig_counts:
+                        try:
+                            unit_rig_counts[int(p[2])] = rig_counts[p[3]]
+                        except ValueError:
+                            pass
+                fout.write(raw + b"\n")
 
         anc = anchor_xyz or fallback_xyz
         if anc is not None:
@@ -207,36 +311,76 @@ def write_replay_stream_index(replay_path):
 def compute_played_bounds(idx_path, replay_path, max_radius, margin=140.0, min_radius=160.0):
     """Find played XY bounding square from sampled ground diver positions in .hd2i/.hd2r."""
     diver_ids = set()
+    rig_counts = {}
+    unit_rig_counts = {}
     offsets = []
     with open(idx_path, "rb", buffering=1024 * 1024) as f:
         for line in f:
-            if line.startswith(b"SPAWN|"):
+            if line.startswith(b"RIG|"):
                 parts = line.rstrip(b"\r\n").split(b"|")
-                if len(parts) >= 6 and (parts[3] == b"4d1c334d294dfa97" or parts[5] == b"1"):
+                if len(parts) >= 5 and len(parts[1]) == 16:
                     try:
-                        diver_ids.add(int(parts[2]))
+                        rig_counts[parts[1]] = (int(parts[3]), len([x for x in parts[4].split(b",") if x]))
+                    except ValueError:
+                        pass
+            elif line.startswith(b"SPAWN|"):
+                parts = line.rstrip(b"\r\n").split(b"|")
+                if len(parts) >= 6:
+                    try:
+                        uid_i = int(parts[2])
+                        if parts[3] in rig_counts:
+                            unit_rig_counts[uid_i] = rig_counts[parts[3]]
+                        if parts[3] == b"4d1c334d294dfa97" or parts[5] == b"1":
+                            diver_ids.add(uid_i)
                     except ValueError:
                         pass
             elif line.startswith(b"IDX|"):
                 parts = line.rstrip(b"\r\n").split(b"|")
                 if len(parts) >= 4:
                     try:
-                        offsets.append((int(parts[2]), int(parts[3])))
+                        is_bin = (len(parts) >= 5 and parts[4] == b"B")
+                        is_kf = (len(parts) >= 6 and parts[5] == b"1")
+                        offsets.append((int(parts[2]), int(parts[3]), is_bin, is_kf))
                     except ValueError:
                         pass
     if not offsets:
         return 0.0, 0.0, max_radius, 0
 
-    step_i = max(1, len(offsets) // 120)
-    sampled = offsets[::step_i]
+    kf_offsets = [o for o in offsets if o[2] and o[3]]
+    pool = kf_offsets if kf_offsets else offsets
+    step_i = max(1, len(pool) // 120)
+    sampled = pool[::step_i]
     d_min_x = d_min_y = a_min_x = a_min_y = 1e18
     d_max_x = d_max_y = a_max_x = a_max_y = -1e18
     d_found = a_found = 0
     xy_lim = max(750.0, max_radius * 1.1)
+
+    def _accum_pt(uid, ux, uy, uz):
+        nonlocal d_min_x, d_max_x, d_min_y, d_max_y, a_min_x, a_max_x, a_min_y, a_max_y, d_found, a_found
+        # Skip orbital Hellpod/Destroyer staging coordinates (z > 180m).
+        if -xy_lim <= ux <= xy_lim and -xy_lim <= uy <= xy_lim and -120.0 <= uz <= 180.0:
+            if ux < a_min_x: a_min_x = ux
+            if ux > a_max_x: a_max_x = ux
+            if uy < a_min_y: a_min_y = uy
+            if uy > a_max_y: a_max_y = uy
+            a_found += 1
+            if uid in diver_ids:
+                if ux < d_min_x: d_min_x = ux
+                if ux > d_max_x: d_max_x = ux
+                if uy < d_min_y: d_min_y = uy
+                if uy > d_max_y: d_max_y = uy
+                d_found += 1
+
     with open(replay_path, "rb", buffering=1024 * 1024) as rf:
-        for off, ln in sampled:
+        for off, ln, is_bin, _ in sampled:
             rf.seek(off)
-            raw = rf.read(ln).decode("ascii", "replace")
+            raw_bytes = rf.read(ln)
+            if is_bin or raw_bytes.startswith(b"B"):
+                if len(raw_bytes) >= 10:
+                    for uid, ux, uy, uz in _iter_bin_tick_roots(raw_bytes[10:], unit_rig_counts):
+                        _accum_pt(uid, ux, uy, uz)
+                continue
+            raw = raw_bytes.decode("ascii", "replace")
             if not raw.startswith("T|"):
                 continue
             b1 = raw.find("|", 2)
@@ -259,19 +403,7 @@ def compute_played_bounds(idx_path, replay_path, max_radius, margin=140.0, min_r
                     uz = float(ublk[c3 + 1:c4])
                 except ValueError:
                     continue
-                # Skip orbital Hellpod/Destroyer staging coordinates (z > 180m).
-                if -xy_lim <= ux <= xy_lim and -xy_lim <= uy <= xy_lim and -120.0 <= uz <= 180.0:
-                    if ux < a_min_x: a_min_x = ux
-                    if ux > a_max_x: a_max_x = ux
-                    if uy < a_min_y: a_min_y = uy
-                    if uy > a_max_y: a_max_y = uy
-                    a_found += 1
-                    if uid in diver_ids:
-                        if ux < d_min_x: d_min_x = ux
-                        if ux > d_max_x: d_max_x = ux
-                        if uy < d_min_y: d_min_y = uy
-                        if uy > d_max_y: d_max_y = uy
-                        d_found += 1
+                _accum_pt(uid, ux, uy, uz)
 
     if d_found > 0:
         min_x, max_x, min_y, max_y, m = d_min_x, d_max_x, d_min_y, d_max_y, margin

@@ -163,6 +163,9 @@ function M.new(deps)
     local max_spawns_per_frame = deps.max_spawns_per_frame
     local find_bracket = deps.parser.find_bracket
     local ensure_stream_bracket = deps.parser.ensure_stream_bracket
+    local temp_count_fn = (S.Script and type(S.Script.temp_count) == 'function'
+        and type(S.Script.set_temp_count) == 'function') and S.Script.temp_count or nil
+    local set_temp_count_fn = temp_count_fn and S.Script.set_temp_count or nil
 
     local function destroy_puppet(w, p)
         local world_api, unit_api = S.World, S.Unit
@@ -379,8 +382,8 @@ function M.new(deps)
                     local linked = false
                     local raw_att_hash = u.attachments[ai]
                     local off = u.attach_offsets and (u.attach_offsets[raw_att_hash] or u.attach_offsets[ahash]) or nil
-                    -- Only link rigged attachments; linking static-physics props can crash C++.
-                    if (u.is_diver or matched > 0) and S.World and type(S.World.link_unit) == 'function' then
+                    -- Only link multi-bone rigged attachments; 1-node static-physics props can crash C++ on link_unit.
+                    if (u.is_diver or matched >= 2) and S.World and type(S.World.link_unit) == 'function' then
                         local ok_lnk = pcall(S.World.link_unit, w, ah, 1, h, 1)
                         if ok_lnk then
                             linked = true
@@ -802,6 +805,7 @@ function M.new(deps)
         end
 
         local spawned = 0
+        local tc_spawn = temp_count_fn and temp_count_fn() or nil
         for pass = 1, 2 do
             local list = (pass == 1) and miss_boned or miss_root
             for i = 1, #list do
@@ -815,10 +819,12 @@ function M.new(deps)
                     play.puppets_by_id[it.u.id] = p
                     spawned = spawned + 1
                 end
+                if tc_spawn then set_temp_count_fn(tc_spawn) end
             end
         end
 
         play.puppets = alive_puppets
+        local tc_up = temp_count_fn and temp_count_fn() or nil
         for i = 1, #alive_puppets do
             local p = alive_puppets[i]
             local uid = p.u.id
@@ -833,6 +839,7 @@ function M.new(deps)
                     plog(fmt('ERR puppet id=%d hash=%s t=%.2f: %s', uid, p.u.hash, t, tostring(err_up)))
                 end
             end
+            if tc_up then set_temp_count_fn(tc_up) end
         end
     end
 
@@ -847,6 +854,7 @@ function M.new(deps)
             and unit_api.teleport_local_rotation or unit_api.set_local_rotation
         local has_dp = (type(unit_api.disable_physics) == 'function')
         local has_upd = (world_api and type(world_api.update_unit) == 'function')
+        local tc = temp_count_fn and temp_count_fn() or nil
 
         for i = 1, #play.puppets do
             local p = play.puppets[i]
@@ -866,6 +874,7 @@ function M.new(deps)
                     if has_upd then pcall(world_api.update_unit, w, h) end
                 end
             end
+            if tc then set_temp_count_fn(tc) end
         end
     end
 

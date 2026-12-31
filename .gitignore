@@ -6,6 +6,7 @@ __pycache__/
 
 # Built patch outputs
 loader/out/
+hooks/
 
 # HD2 replay, capture, and patch outputs
 *.hd2r

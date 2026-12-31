@@ -1,6 +1,6 @@
 # HD2 Stingray Lua 5.1 API Ledger
 
-Updated: 2026-12-30
+Updated: 2026-12-31
 
 Single source of truth for Stingray Lua 5.1 API behavior observed live in Helldivers 2, including verified working APIs, missing globals, and C++ crash traps.
 
@@ -37,11 +37,16 @@ Single source of truth for Stingray Lua 5.1 API behavior observed live in Helldi
 - Caching raw `Vector3` / `Quaternion` / `Matrix4x4` across frames - **DANGLING TEMP POOL / NaN**: Stingray wipes its temp math pool every frame; reusing a `Quaternion` from Frame 0 on Frame 1+ writes `NaN`/garbage into transforms (`cpp_terrain_probe.txt`: Frame 0 `q=(-0.707,0,0,0.707)` -> Frame 5 `quat_valid=false`). Always store plain Lua numbers and construct fresh `Vector3`/`Quaternion` inside per-frame functions.
 - Calling any `World.*` / `Application.destroy_viewport` on a cached `World` handle after `Application.main_world()` switches to a new world (Ship <-> Planet drop/extract) - **DANGLING POINTER CRASH**: Stingray destroys the old `World*` immediately; dereferencing it crashes C++ even inside `pcall`. On `w ~= active_world`, reset Lua state only (`gui = nil`, clear tables) and never call `World.*` on the old world.
 - `Unit.bones(u)` on non-animated units (`has_animation_state_machine == false`) - `CRASHES` C++ (`diver_gear_trace.txt`: `> Unit.bones(nosm #1) hash=465f4895f3dc98d1 nsg=2 nm=1`); ONLY call `Unit.bones(u)` when `has_animation_state_machine(u) == true` (or probe specific names with `Unit.has_node`).
+- `Unit.animation_layer_info(u, 0)` - `CRASHES` C++ (`> diver_layer_info_0`; layer index is 1-based).
+- `World.link_unit(w, child, 1, parent, 1)` on 1-node static-physics props (e.g. `4669a2530c3ca4b7`, `matched=1/13`) - `CRASHES` C++ (`player_log.txt`: ends right after `Attach bones 4669a2530c3ca4b7: matched=1/13`); guard with `u.is_diver or matched >= 2`.
+- Stingray per-frame temp math pool overflow (~380-415+ units per frame in 4-player loops) - `CRASHES` C++; `Script.temp_count()` returns 1 number (byte offset of unified temp math buffer, identical to `Script.temp_byte_count()`), NOT 3 numbers `(v, q, m)`. Rewind per unit with `Script.set_temp_count(tc)` in heavy loops.
 - `Unit.terrain` / `Terrain.*` / `TerrainOffset.sample` - **UNREACHABLE on live planets**: verified `num_terrains=0` and `num_landscapes=0` across all `7` worlds, `529` levels, `1,913` prefabs, and `5,903` unique alive units (`cpp_terrain_probe.txt`); large meshes are only background vistas (`moor_vista_prime_01_6km` / `02_6km`) and distant ships (`se_destroyer_spacebattle`)
 - `Wwise` / `WwiseWorld` globals - `MISSING`
 - `Float32Array.new` - `MISSING` (call `Float32Array()` or `Float32Array(n)` directly)
 - `RenderBuffer.create_buffer()` (0-arg) - `CRASHES` (`ship_gpu_skip.txt`)
 - `ProceduralMesh.create()` (0-arg) and `ProceduralMesh.create(world)` - `CRASHES` (`ship_gpu_skip.txt`)
+- `Renderer.update_texture_base64('custom/...', 'AAAA')` - `CRASHES` C++ (`sideways_api_trace.txt`: `> renderer_update_tex_probe`)
+- `LODObject` 1-arg `get_screen_size(lo)` / `set_static_select(lo, 0/-1)` on planet units (`sideways_api_trace.txt`: `> lod_object_probe` at `num_units=22024`) - `CRASHES` C++; use `Unit.set_unit_visibility(u, false)` instead.
 - `package.loadlib` on unsigned custom DLL - `FAILS` (`system error 577`)
 - `PluginManager.load_plugin` on custom DLL (`hd2_terrain_pluginw64_release.dll`) - `FAILS` (returned `nil`, no DllMain log)
 - `#Application.worlds() >= 5` as a "is Ship" check - **WRONG** (`11` worlds on Ship, `7` worlds on planet!)
@@ -73,7 +78,7 @@ Single source of truth for Stingray Lua 5.1 API behavior observed live in Helldi
 | `Viewport.set_rect` | `WORKS (CAVEAT)` | `Viewport.set_rect(vp, 0, 0, 0.25, 0.25)` renders a clean sub-view (`860x360` top-left tile in `cam2_C_rect25_gb0.dds`), BUT clears `linear_depth` outside the rect on each call (tile-grid pattern in `cam2_C_rect25_depth.dds`), so cannot accumulate multiple tiles into one depth atlas. |
 | `Application.render_world` | `WORKS (CAVEAT)` | **MUST be called inside `on_render()`** (calling inside `update(dt)` explodes stretched triangles). Verified live on planet inside `on_render()` (`cam2_freecam.txt`: 4 full `3440x1440` shots + 8 DDS dumps in `203.0ms`, 0 artifacts, `cam2` Shot A == `cam1` Shot D). Calling every frame halves FPS and smears FSR3 because it runs before HD2's main pass; single-shot capture per frame stays invisible. |
 | `Viewport.set_output_render_target` | `UNTESTED` | Present in `stingray_api_live.txt`; next gate for routing offscreen viewport to custom RT |
-| `Application.create_render_target` | `UNTESTED` | Present in `stingray_api_live.txt` |
+| `Application.create_render_target` | `CRASHES` | Verified native C++ crash on `("hd2_probe_rt", 512, 512, "rgba8")` (`rt_probe_trace.txt`: `> crt_wh_fmt`) |
 | `Application.new_world` | `UNTESTED` | Present in `stingray_api_live.txt` |
 
 ### World
@@ -98,7 +103,7 @@ Single source of truth for Stingray Lua 5.1 API behavior observed live in Helldi
 | `World.set_shading_environment` | `CRASHES` | 2-arg `World.set_shading_environment(w, se)` crashes C++ live; use `Application.render_world(w, cam, vp, se)` inside `on_render()` instead. |
 | `ShadingEnvironment.material` | `CRASHES` | 1-arg `ShadingEnvironment.material(se)` crashed C++ live. |
 | `ShadingEnvironmentBlendComponent.instances` | `CRASHES` | Calling `ShadingEnvironmentBlendComponent.instances(w)` with `World*` crashed C++ live. |
-| `World.link_unit` / `World.unlink_unit` | `WORKS` | Links `child` to `parent` natively (`World.link_unit(w, ah, 1, h, 1)`). Child node 1 moves in parent-local space afterward; unlink before `World.destroy_unit`. |
+| `World.link_unit` / `World.unlink_unit` | `WORKS (CAVEAT)` | Links `child` to `parent` natively (`World.link_unit(w, ah, 1, h, 1)`). Child node 1 moves in parent-local space afterward; unlink before `World.destroy_unit`. `CRASHES` C++ on 1-node static-physics props (`4669a2530c3ca4b7`, `matched=1/13`); guard with `u.is_diver or matched >= 2`. |
 | `World.animation_event_stream_get` | `WORKS` | Returns cleanly (`0` on Ship; planet combat untested). |
 | `World.create_particles` / `link_particles` / `move_particles` / `destroy_particles` / `set_particles_variable` | `WORKS (CAVEAT)` | All 5 functions present and `Application.can_get('particles', id64)` works cleanly. |
 | `World.replay` | `WORKS (CAVEAT)` | Calls cleanly without crashing; returns `nil` on normal `main_world()`. |
@@ -202,6 +207,7 @@ Single source of truth for Stingray Lua 5.1 API behavior observed live in Helldi
 | `Mesh.material` | `WORKS` | Returned `[Material]` (`ship_gpu_test.txt`) |
 | `Mesh.get_geometry_stats` | `WORKS` | Returned `(371, 20)` (`ship_gpu_test.txt`) |
 | `Material.id64` | `WORKS` | Returned `IdString64` (`ship_gpu_test.txt`) |
+| `Material.set_scalar` / `set_vector3` / `set_shader_pass_flag` | `WORKS` | Verified `ok=true` on `plane_primitive` material `29ddde373c760d73` (`sideways_api_log.txt`) |
 | `Light.set_local_position` | `CRASHES` | Native C++ crash when called on Ship lights |
 | `Light.set_color` | `CRASHES` | Native C++ crash when called on Ship lights |
 | `Light.set_box_min` | `CRASHES` | Native C++ crash on live Ship box light `6906ba0515f518d7` (`player_log.txt`: `> box_light_setup`) |
@@ -232,6 +238,9 @@ Single source of truth for Stingray Lua 5.1 API behavior observed live in Helldi
 | `ProceduralMesh.create(world)` | `CRASHES` | Auto-skipped (`pm:create_world`) |
 | `ProceduralMesh.set_batch_info` / `add_resource` | `UNTESTED` | Blocked on finding a working `ProceduralMesh.create` signature |
 | `Renderer.resource` | `WORKS (CAVEAT)` | Returns non-nil lightuserdata even for bogus names (`zz_nonexistent_rt_99999`, `yy_nonexistent_rt_88888`, `eq_dummy1=false`) and reused `PTR_2` across `"heightmap"`, `"bake_terrain_blending_normals"`, and `"gbuffer_depth"` (`cpp_terrain_probe.txt`, 14:39:06, 24ms, no crash). Cannot prove RT existence or read pixels from Lua. Calling `tostring()` on returned lightuserdata `CRASHES` C++ (`< rt_gbuffer_depth`). |
+| `Renderer.is_d3d12_supported` | `WORKS` | Returned `false` cleanly (`sideways_api_log.txt`) |
+| `Renderer.begin_stream_captures` / `end_stream_captures` | `WORKS` | Both 0-arg calls returned `ok=true, nil` (`sideways_api_log.txt`) |
+| `Renderer.update_texture_base64` | `CRASHES` | Crashed C++ on `('custom/hd2_replay_terrain_color', 'AAAA')` (`sideways_api_trace.txt`: `> renderer_update_tex_probe`) |
 
 ### Math, Transforms & IDs
 | API | Status | Notes / Evidence |
@@ -278,6 +287,12 @@ Single source of truth for Stingray Lua 5.1 API behavior observed live in Helldi
 | `EntityManager.*` | `UNTESTED` | Present in `stingray_api_live.txt` |
 | `Speedtree.*` | `UNTESTED` | Present in `stingray_api_live.txt` (`42` speedtrees in level sample 1) |
 | `Broadphase.*` / `InfluenceMap.*` | `UNTESTED` | Present in `stingray_api_live.txt` |
+| `Script.temp_count` | `WORKS (CAVEAT)` | Returns 1 number (byte offset of unified temp math buffer, identical to `Script.temp_byte_count()`), NOT 3 numbers `(v, q, m)` as in older Stingray; verified live `0 -> 36` after 1 `Vector3` + 1 `Quaternion`. |
+| `Script.temp_byte_count` | `WORKS` | Returns identical byte offset to `Script.temp_count()`. |
+| `Script.set_temp_count` | `WORKS` | 1-arg `Script.set_temp_count(tc)` rewinds temp math pool cleanly (`36 -> 0`); required per unit in heavy loops to prevent C++ pool overflow at 380+ units. |
+| `Script.new_array` / `new_table` | `WORKS` | Pre-allocates Lua array/table cleanly (`sideways_api_log.txt`: `arr=true:42`, `tbl=true:99`) |
+| `Script.serialize` / `deserialize` | `WORKS` | Round-trips Lua tables cleanly in C++ (200 floats = `6420B`, `0.000ms`; ~16x larger than `BIN2`) |
+| `Script.configure_garbage_collection` | `WORKS` | 0-arg call returned `ok=true, nil` (`sideways_api_log.txt`) |
 | `PhysicsWorld.*` / `Actor.*` / `Wwise*` | `MISSING` | Absent from `stingray_api_live.txt` |
 | `io.open` / `os.getenv` / `os.clock` / `os.date` | `WORKS` | Full local disk read/write and hot-reload verified |
 | `loadstring` / `setfenv` / `debug.getregistry` | `WORKS` | Used by `loader.lua`, `player.lua`, `recorder.lua` |

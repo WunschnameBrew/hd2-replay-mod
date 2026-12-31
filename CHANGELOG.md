@@ -2,6 +2,25 @@
 
 All notable changes to **HD2ReplayMod** are documented in this file.
 
+## [Unreleased]
+
+### Added & Performance
+- Binary `.hd2r` v2 (`BIN2`) tick format across `replay\recorder.lua`, `builder\replay_index.py`, `replay\player\parser.lua`, and `replay\player.lua` (opened in `'wb'`/`'rb'` binary mode, fully backwards compatible with legacy ASCII `T|` replays):
+  - Replaces ASCII float ticks with compact `B` binary records using smallest-3 `int16` quaternions, `int32` millimeter roots, `int16` 0.5mm local bone positions, 5-byte `SAME_AS_PREV` markers for motionless units, and 2-second keyframes (`~148 MB/min` -> `~16.4 MB/min`, `59.6 MB` for a ~3.6m fight).
+- Canary-bone sleep (`can_sleep_boned`) in `replay\recorder.lua`: skips reading remaining bones on locked enemy rigs whose root and up to 3 canary bones did not move since the last tick, while preserving full 15 Hz fidelity on all moving units and Helldivers.
+- Combined live benchmark (scene/planet-dependent):
+  - Solo (~3.6m fight): cut median `bone_ms` from `78-87 ms/s` to `30 ms/s`, `io_ms` to `0.0 ms/s`, `avg_mod_ms` to `0.34 ms/frame`, and `peak_mod_ms` to `1.0 ms` across up to `252` uncapped boned units (`59.6 MB`, `~16.4 MB/min`).
+  - Full 4-player match (19.4m, `16,400` ticks): `497.52 MB` (`25.67 MB/min`), `0.63 ms/frame` avg, `2.0 ms` median peak, `8.8 FPS` cost (`115.3 FPS`), median `281` / peak `397` tracked boned units, zero crashes.
+- 60% keyboard alternate playback controls in `replay\player.lua`: added `P` (pause/resume), `,`/`.` (scrub `-3s`/`+3s`), and `U`/`O` (speed down/up) alongside arrow keys and `F8`.
+- Opt-in gitignored dev hook slots (`hooks\recorder_hook.lua`, `hooks\player_hook.lua`) in `replay\recorder.lua` / `replay\player.lua`, with recorder `prof_*` timers gated behind `enable_prof(true)` so shipping runs pay zero profiler overhead.
+
+### Fixed
+- Stingray per-frame temp math pool overflow crashes at 380-400+ units in 4-player matches (added per-unit 1-arg `Script.temp_count` / `Script.set_temp_count` rewind in `replay\recorder.lua`, `replay\player\puppets.lua`, and `replay\player.lua`, plus split `start_tick_job` and `step_tick_job` onto separate frames).
+- `can_sleep_boned` nil arithmetic error when shared `bone_prof` grew canary indices (`prof.ver` / `e.canary_ver` guard plus `log_rec_err` and `rec.tick_job = nil` recovery in `replay\recorder.lua`).
+- Batch-1 dead-unit bone read crash between `start_tick_job` and `step_tick_job` frames (always verify `Unit.alive` + `nsg >= max_node` in `step_tick_job` and guard `Unit.world_pose` in `step_discovery_sweep`).
+- `BIN2` root stride bug in `builder\replay_index.py` (`_iter_bin_tick_roots` advanced `+24` instead of `+18`, misaligning `uid=2` anchor in 4-player replays and causing float32 precision collapse / voxel corruption in Theater).
+- Immediate Theater playback C++ crash on 1-node static-physics props (`4669a2530c3ca4b7`, `matched=1/13`) passed to `World.link_unit` in `replay\player\puppets.lua` (tightened to `u.is_diver or matched >= 2`).
+
 ## [0.1.1-prealpha] - 2026-12-30
 
 ### Added

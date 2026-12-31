@@ -10,13 +10,13 @@ GLOBAL (loader\loader.lua):
 REPLAY PLAYER (replay\player.lua):
   F7               Play / Stop latest .hd2r (auto +500m Theater on Ship, Orig on Planet)
   Shift + F7       Play / Stop Anchored 6m in front of your diver
-  F8               Play / Pause
+  F8 / P           Play / Pause
   F9               Toggle +500m Clean Space Theater + 6-DOF Free-Cam
                    (WASD move, Space/C/Ctrl up/down, Shift 3x, RMB+Mouse or IJKL look)
   1 - 4            Follow active Helldiver 1-4 while in Theater (W/S zoom, RMB/IJKL orbit)
   5                Exit player follow back to Theater free-cam
-  Left / Right     Rewind -3s / Skip +3s (hold to scrub)
-  Up / Down        Speed cycle (0.25x / 0.50x / 1.00x / 2.00x)
+  Left / Right     Rewind -3s / Skip +3s (hold to scrub; or , / . on 60% keyboards)
+  Up / Down        Speed cycle (0.25x / 0.50x / 1.00x / 2.00x; or U / O on 60% keyboards)
   F10              Toggle static map buildings/props (default ON)
   F11              Cycle Theater light brightness (DAY / BRIGHT / HIGH / SOFT / DIM / OFF)
 

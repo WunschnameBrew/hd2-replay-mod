@@ -6,13 +6,13 @@
 -- Controls:
 --   F7         -> Play / Stop latest replay (auto +500m Theater on Ship, Orig on Planet)
 --   Shift + F7 -> Play / Stop Anchored 6m in front of your diver
---   F8         -> Play / Pause
+--   F8 / P     -> Play / Pause
 --   F9         -> Toggle +500m Clean Space Theater + 6-DOF Free-Cam
 --   F10        -> Toggle static prop spawning (PROPS: OFF / ON)
 --   F11        -> Cycle Theater light brightness
 --   1-4 / 5    -> Follow active Helldiver 1-4 in Theater (W/S zoom, RMB look) / Exit follow
---   Left/Right -> Rewind -3s / Skip +3s (hold to scrub)
---   Up/Down    -> Speed cycle (0.25x, 0.5x, 1.0x, 2.0x)
+--   Left/Right -> Rewind -3s / Skip +3s (or , / . on 60% keyboards)
+--   Up/Down    -> Speed cycle (0.25x, 0.5x, 1.0x, 2.0x; or U / O on 60% keyboards)
 -- ============================================================================
 
 local MAX_SPAWNS_PER_FRAME = 16   -- Non-diver stream spawns per frame to prevent hitches
@@ -352,6 +352,7 @@ local function start_replay(w, now, anchor_mode)
         strm = {
             f = data.stream_f,
             tick_t = data.tick_t, tick_off = data.tick_off, tick_len = data.tick_len,
+            tick_bin = data.tick_bin, tick_kf = data.tick_kf,
             units_by_id = data.units_by_id,
             k0 = nil, k1 = nil, snap0 = nil, snap1 = nil, seek_warned = false,
         }
@@ -539,6 +540,11 @@ local function start_replay(w, now, anchor_mode)
             end)
         end
         local has_set_scale = (type(unit_api.set_local_scale) == 'function')
+        local sc = S.Script
+        local tc_fn = (type(sc) == 'table' and type(sc.temp_count) == 'function'
+            and type(sc.set_temp_count) == 'function') and sc.temp_count or nil
+        local stc_fn = tc_fn and sc.set_temp_count or nil
+        local tc = tc_fn and tc_fn() or nil
         for i = 1, #s_list do
             local sp = s_list[i]
             if not att_hashes[sp[1]] then
@@ -552,6 +558,7 @@ local function start_replay(w, now, anchor_mode)
                     static_handles[#static_handles + 1] = sh
                 end
             end
+            if tc then stc_fn(tc) end
         end
         plog(fmt('Spawned %d/%d static props (%d out-of-bounds clipped).', #static_handles, #data.statics, clipped))
     end
@@ -684,6 +691,11 @@ local function update(dt, w, n_units)
         local down_id = get_key_id(kb, 'down', kb.DOWN or 4)
         local left_id = get_key_id(kb, 'left', kb.LEFT or 1)
         local right_id = get_key_id(kb, 'right', kb.RIGHT or 2)
+        local p_id = get_key_id(kb, 'p')
+        local spd_dn_id = get_key_id(kb, 'u')
+        local spd_up_id = get_key_id(kb, 'o')
+        local sc_l_id = get_key_id(kb, 'comma') or get_key_id(kb, ',')
+        local sc_r_id = get_key_id(kb, 'period') or get_key_id(kb, '.')
 
         if f9_id and kb.pressed(f9_id) == true then
             if theater.active and theater_mod then
@@ -725,7 +737,7 @@ local function update(dt, w, n_units)
                     start_replay(w, now, 'original')
                 end
             end
-        elseif f8_id and kb.pressed(f8_id) == true and play.active then
+        elseif ((f8_id and kb.pressed(f8_id) == true) or (p_id and kb.pressed(p_id) == true)) and play.active then
             play.paused = not play.paused
         elseif f10_id and kb.pressed(f10_id) == true then
             play.spawn_static = not play.spawn_static
@@ -734,9 +746,9 @@ local function update(dt, w, n_units)
         elseif f11_id and kb.pressed(f11_id) == true and theater.active and theater_mod and theater_mod.cycle_light then
             play.notice = theater_mod.cycle_light()
             play.notice_until = now + 3.0
-        elseif up_id and kb.pressed(up_id) == true and play.active then
+        elseif ((up_id and kb.pressed(up_id) == true) or (spd_up_id and kb.pressed(spd_up_id) == true)) and play.active then
             play.speed_idx = min(#SPEEDS, play.speed_idx + 1)
-        elseif down_id and kb.pressed(down_id) == true and play.active then
+        elseif ((down_id and kb.pressed(down_id) == true) or (spd_dn_id and kb.pressed(spd_dn_id) == true)) and play.active then
             play.speed_idx = max(1, play.speed_idx - 1)
         end
 
@@ -764,8 +776,8 @@ local function update(dt, w, n_units)
                     play.notice_until = now + 2.0
                 end
             end
-            local ld = left_id and is_down(kb, left_id)
-            local rd = right_id and is_down(kb, right_id)
+            local ld = (left_id and is_down(kb, left_id)) or (sc_l_id and is_down(kb, sc_l_id))
+            local rd = (right_id and is_down(kb, right_id)) or (sc_r_id and is_down(kb, sc_r_id))
             if (ld or rd) and now >= next_scrub_rep then
                 next_scrub_rep = now + 0.18
                 play.t = max(0, min(play.max_t, play.t + (rd and 3.0 or -3.0)))
@@ -833,10 +845,32 @@ _env.update = update
 _env.render = render
 _env.shutdown = shutdown
 
-return {
+local player_mod = {
     update = update,
     render = render,
     shutdown = shutdown,
     on_world_reset = on_world_reset,
     is_busy = is_busy,
 }
+
+-- Optional opt-in dev hook slot (gitignored under hooks/).
+if type(HD2_MOD_ROOT) == 'string' and type(io_) == 'table' and type(io_.open) == 'function' then
+    local ok_h, hf = pcall(io_.open, HD2_MOD_ROOT .. '\\hooks\\player_hook.lua', 'r')
+    if ok_h and hf then
+        local hsrc = hf:read('*a')
+        hf:close()
+        local hchunk = loadstring(hsrc, '@PLAYER_HOOK')
+        if hchunk then
+            local ok_m, hmod = pcall(hchunk)
+            if ok_m and type(hmod) == 'table' then
+                if type(hmod.wrap) == 'function' then
+                    pcall(hmod.wrap, player_mod)
+                elseif type(hmod.run) == 'function' then
+                    pcall(hmod.run, player_mod)
+                end
+            end
+        end
+    end
+end
+
+return player_mod

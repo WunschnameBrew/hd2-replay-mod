@@ -10,8 +10,111 @@ local string_ = rawget(G, 'string') or {}
 local io_ = rawget(G, 'io')
 
 local type, tostring, tonumber, pcall = type, tostring, tonumber, pcall
-local floor = math_.floor
-local sub, lower, fmt, gmatch = string_.sub, string_.lower, string_.format, string_.gmatch
+local floor, max, sqrt = math_.floor, math_.max, math_.sqrt
+local sub, lower, fmt, gmatch, byte = string_.sub, string_.lower, string_.format, string_.gmatch, string_.byte
+
+local INV_32767 = 1.0 / 32767.0
+
+local function read_u32(s, pos)
+    local b0, b1, b2, b3 = byte(s, pos, pos + 3)
+    return b0 + b1 * 256 + b2 * 65536 + b3 * 16777216
+end
+
+local function read_i32(s, pos)
+    local u = read_u32(s, pos)
+    if u >= 2147483648 then return u - 4294967296 end
+    return u
+end
+
+local function read_i16(s, pos)
+    local b0, b1 = byte(s, pos, pos + 1)
+    local u = b0 + b1 * 256
+    if u >= 32768 then return u - 65536 end
+    return u
+end
+
+local function unpack_q3(s, pos)
+    local qx = read_i16(s, pos) * INV_32767
+    local qy = read_i16(s, pos + 2) * INV_32767
+    local qz = read_i16(s, pos + 4) * INV_32767
+    local w2 = 1.0 - qx * qx - qy * qy - qz * qz
+    local qw = w2 > 0.0 and sqrt(w2) or 0.0
+    return qx, qy, qz, qw
+end
+
+local function parse_bin_payload(raw, units_by_id, prev_by_id)
+    local total = #raw
+    if total < 10 or byte(raw, 1) ~= 66 then return nil end
+    local payload_len = read_u32(raw, 7)
+    local stop_pos = 10 + payload_len
+    if stop_pos > total then stop_pos = total end
+
+    local by_id, ids = {}, {}
+    local pos = 11
+    while pos + 4 <= stop_pos do
+        local uid = read_u32(raw, pos)
+        local uflags = byte(raw, pos + 4)
+        pos = pos + 5
+        if uflags == 2 then
+            local prev = prev_by_id and prev_by_id[uid] or nil
+            if prev then
+                by_id[uid] = prev
+                ids[#ids + 1] = uid
+            end
+        else
+            if pos + 17 > stop_pos then break end
+            local rx = read_i32(raw, pos) * 0.001
+            local ry = read_i32(raw, pos + 4) * 0.001
+            local rz = read_i32(raw, pos + 8) * 0.001
+            local qx, qy, qz, qw = unpack_q3(raw, pos + 12)
+            pos = pos + 18
+
+            local st = units_by_id[uid]
+            local pa, ra = nil, nil
+            if uflags == 1 and st and st.rig then
+                local n_pos = st.rig.n_pos
+                local n_bones = #st.rig.names
+                local need = (n_pos + n_bones) * 6
+                if pos + need - 1 <= stop_pos and n_bones > 0 then
+                    if n_pos > 0 then
+                        pa = {}
+                        for k = 0, n_pos - 1 do
+                            local off = pos + k * 6
+                            local base = k * 3
+                            pa[base + 1] = read_i16(raw, off) * 0.0005
+                            pa[base + 2] = read_i16(raw, off + 2) * 0.0005
+                            pa[base + 3] = read_i16(raw, off + 4) * 0.0005
+                        end
+                    end
+                    ra = {}
+                    local roff = pos + n_pos * 6
+                    for k = 0, n_bones - 1 do
+                        local off = roff + k * 6
+                        local bqx, bqy, bqz, bqw = unpack_q3(raw, off)
+                        local base = k * 4
+                        ra[base + 1] = bqx
+                        ra[base + 2] = bqy
+                        ra[base + 3] = bqz
+                        ra[base + 4] = bqw
+                    end
+                    pos = pos + need
+                else
+                    break
+                end
+            end
+
+            if st then
+                by_id[uid] = {
+                    rx = rx, ry = ry, rz = rz,
+                    qx = qx, qy = qy, qz = qz, qw = qw,
+                    bpos = pa, brot = ra,
+                }
+                ids[#ids + 1] = uid
+            end
+        end
+    end
+    return by_id, ids
+end
 
 local function parse_meta_line(tag, line, pipe1, rigs, units_by_id, unit_list, statics, state)
     if tag == 'RIG' then
@@ -182,7 +285,7 @@ function M.new(deps)
     end
 
     local function load_replay_file(path)
-        local f, err = io_.open(path, 'r')
+        local f, err = io_.open(path, 'rb')
         if not f then return nil, tostring(err) end
         local ok_s, sz = pcall(f.seek, f, 'end')
         if ok_s and type(sz) == 'number' and sz > max_inmem_bytes then
@@ -197,33 +300,74 @@ function M.new(deps)
         local statics = {}
         local max_t = 0
         local state = { local_uid = nil }
+        local prev_by_id = nil
 
-        for line in f:lines() do
-            if #line > 2 then
-                local pipe1 = line:find('|', 1, true)
-                if pipe1 then
-                    local tag = sub(line, 1, pipe1 - 1)
-                    if not parse_meta_line(tag, line, pipe1, rigs, units_by_id, unit_list, statics, state) and tag == 'T' then
-                        local pipe2 = line:find('|', pipe1 + 1, true)
-                        if pipe2 then
-                            local t = tonumber(sub(line, pipe1 + 1, pipe2 - 1))
-                            if t then
-                                if t > max_t then max_t = t end
-                                local payload = sub(line, pipe2 + 1)
-                                for ublk in gmatch(payload, '[^;]+') do
-                                    local _, st, rx, ry, rz, qx, qy, qz, qw, pa, ra = parse_unit_sample(ublk, units_by_id)
-                                    if st then
-                                        local fi = #st.frames + 1
-                                        st.frames[fi] = t
-                                        st.rx[fi] = rx
-                                        st.ry[fi] = ry
-                                        st.rz[fi] = rz
-                                        st.qx[fi] = qx
-                                        st.qy[fi] = qy
-                                        st.qz[fi] = qz
-                                        st.qw[fi] = qw
-                                        if pa then st.bpos[fi] = pa end
-                                        if ra then st.brot[fi] = ra end
+        while true do
+            local b0 = f:read(1)
+            if not b0 then break end
+            if b0 == 'B' then
+                local hdr = f:read(9)
+                if not hdr or #hdr < 9 then break end
+                local t_ms = read_u32(hdr, 2)
+                local plen = read_u32(hdr, 6)
+                local payload = plen > 0 and f:read(plen) or ''
+                if plen > 0 and (not payload or #payload < plen) then break end
+                local nxt = f:read(1)
+                if nxt and nxt ~= '\n' then f:seek('cur', -1) end
+                local t = t_ms * 0.001
+                if t > max_t then max_t = t end
+                local by_id, ids = parse_bin_payload(b0 .. hdr .. payload, units_by_id, prev_by_id)
+                if by_id then
+                    prev_by_id = by_id
+                    for k = 1, #ids do
+                        local uid = ids[k]
+                        local st = units_by_id[uid]
+                        local s = by_id[uid]
+                        if st and s then
+                            local fi = #st.frames + 1
+                            st.frames[fi] = t
+                            st.rx[fi] = s.rx
+                            st.ry[fi] = s.ry
+                            st.rz[fi] = s.rz
+                            st.qx[fi] = s.qx
+                            st.qy[fi] = s.qy
+                            st.qz[fi] = s.qz
+                            st.qw[fi] = s.qw
+                            if s.bpos then st.bpos[fi] = s.bpos end
+                            if s.brot then st.brot[fi] = s.brot end
+                        end
+                    end
+                end
+            else
+                local rest = f:read('*l')
+                local line = b0 .. (rest or '')
+                if #line > 2 then
+                    line = line:gsub('\r$', '')
+                    local pipe1 = line:find('|', 1, true)
+                    if pipe1 then
+                        local tag = sub(line, 1, pipe1 - 1)
+                        if not parse_meta_line(tag, line, pipe1, rigs, units_by_id, unit_list, statics, state) and tag == 'T' then
+                            local pipe2 = line:find('|', pipe1 + 1, true)
+                            if pipe2 then
+                                local t = tonumber(sub(line, pipe1 + 1, pipe2 - 1))
+                                if t then
+                                    if t > max_t then max_t = t end
+                                    local payload = sub(line, pipe2 + 1)
+                                    for ublk in gmatch(payload, '[^;]+') do
+                                        local _, st, rx, ry, rz, qx, qy, qz, qw, pa, ra = parse_unit_sample(ublk, units_by_id)
+                                        if st then
+                                            local fi = #st.frames + 1
+                                            st.frames[fi] = t
+                                            st.rx[fi] = rx
+                                            st.ry[fi] = ry
+                                            st.rz[fi] = rz
+                                            st.qx[fi] = qx
+                                            st.qy[fi] = qy
+                                            st.qz[fi] = qz
+                                            st.qw[fi] = qw
+                                            if pa then st.bpos[fi] = pa end
+                                            if ra then st.brot[fi] = ra end
+                                        end
                                     end
                                 end
                             end
@@ -251,7 +395,8 @@ function M.new(deps)
         local units_by_id = {}
         local unit_list = {}
         local statics = {}
-        local tick_t, tick_off, tick_len = {}, {}, {}
+        local tick_t, tick_off, tick_len, tick_bin, tick_kf = {}, {}, {}, {}, {}
+        local last_kf = 1
         local max_t = 0
         local state = { local_uid = nil }
         local anchor_pos = nil
@@ -263,15 +408,19 @@ function M.new(deps)
                     local tag = sub(line, 1, pipe1 - 1)
                     if not parse_meta_line(tag, line, pipe1, rigs, units_by_id, unit_list, statics, state) then
                         if tag == 'IDX' then
-                            local ts_s, off_s, len_s = line:match('^IDX|([^|]+)|(%d+)|(%d+)')
+                            local ts_s, off_s, len_s, bin_s, kf_s = line:match('^IDX|([^|]+)|(%d+)|(%d+)|?([^|]*)|?(%d*)')
                             local tv = tonumber(ts_s)
                             local off = tonumber(off_s)
                             local len = tonumber(len_s)
                             if tv and off and len then
                                 local k = #tick_t + 1
+                                local is_b = (bin_s == 'B')
+                                if is_b and kf_s == '1' then last_kf = k end
                                 tick_t[k] = tv
                                 tick_off[k] = off
                                 tick_len[k] = len
+                                tick_bin[k] = is_b
+                                tick_kf[k] = is_b and last_kf or k
                                 if tv > max_t then max_t = tv end
                             end
                         elseif tag == 'ANCHOR' then
@@ -311,10 +460,12 @@ function M.new(deps)
             tick_t = tick_t,
             tick_off = tick_off,
             tick_len = tick_len,
+            tick_bin = tick_bin,
+            tick_kf = tick_kf,
         }
     end
 
-    local function read_stream_tick(st, idx)
+    local function read_raw_tick(st, idx, prev_by_id)
         if not (st and st.f) or idx < 1 or idx > #st.tick_off then return nil end
         local off = st.tick_off[idx]
         -- Stop before the signed 32-bit fseek limit in Lua 5.1 on Windows.
@@ -329,13 +480,36 @@ function M.new(deps)
         end
         local ok_s, cur = pcall(st.f.seek, st.f, 'set', off)
         if not (ok_s and cur) then return nil end
-        local ok_r, line = pcall(st.f.read, st.f, st.tick_len[idx])
-        if not (ok_r and type(line) == 'string') then return nil end
-        local pipe1 = line:find('|', 1, true)
-        local pipe2 = pipe1 and line:find('|', pipe1 + 1, true) or nil
+        local ok_r, raw = pcall(st.f.read, st.f, st.tick_len[idx])
+        if not (ok_r and type(raw) == 'string') then return nil end
+        if st.tick_bin and st.tick_bin[idx] then
+            local by_id, ids = parse_bin_payload(raw, st.units_by_id, prev_by_id)
+            if not by_id then return nil end
+            return { t = st.tick_t[idx], by_id = by_id, ids = ids }
+        end
+        local pipe1 = raw:find('|', 1, true)
+        local pipe2 = pipe1 and raw:find('|', pipe1 + 1, true) or nil
         if not pipe2 then return nil end
-        local by_id, ids = parse_tick_payload(sub(line, pipe2 + 1), st.units_by_id)
+        local by_id, ids = parse_tick_payload(sub(raw, pipe2 + 1), st.units_by_id)
         return { t = st.tick_t[idx], by_id = by_id, ids = ids }
+    end
+
+    local function read_stream_tick(st, idx, prev_snap)
+        if not (st and st.tick_bin and st.tick_bin[idx]) then
+            return read_raw_tick(st, idx, nil)
+        end
+        local kf = (st.tick_kf and st.tick_kf[idx]) or idx
+        if kf == idx then
+            return read_raw_tick(st, idx, nil)
+        end
+        if prev_snap and st.tick_t[idx - 1] and kf < idx then
+            return read_raw_tick(st, idx, prev_snap.by_id)
+        end
+        local snap = read_raw_tick(st, kf, nil)
+        for k = kf + 1, idx do
+            snap = read_raw_tick(st, k, snap and snap.by_id or nil)
+        end
+        return snap
     end
 
     -- Cache two tick snapshots (k0, k1). Do not read unchanged ticks again on each frame.
@@ -349,19 +523,31 @@ function M.new(deps)
         if i0 == st.k1 and st.snap1 ~= nil then
             st.k0, st.snap0 = st.k1, st.snap1
             st.k1 = i1
-            st.snap1 = (i1 == i0) and st.snap0 or read_stream_tick(st, i1)
+            if i1 == i0 then
+                st.snap1 = st.snap0
+            elseif i1 == i0 + 1 then
+                st.snap1 = read_raw_tick(st, i1, st.snap0.by_id)
+            else
+                st.snap1 = read_stream_tick(st, i1, nil)
+            end
             return st.snap0, st.snap1, a
         end
         if i1 == st.k0 and st.snap0 ~= nil then
             st.k1, st.snap1 = st.k0, st.snap0
             st.k0 = i0
-            st.snap0 = (i0 == i1) and st.snap1 or read_stream_tick(st, i0)
+            st.snap0 = (i0 == i1) and st.snap1 or read_stream_tick(st, i0, nil)
             return st.snap0, st.snap1, a
         end
         st.k0 = i0
-        st.snap0 = read_stream_tick(st, i0)
+        st.snap0 = read_stream_tick(st, i0, nil)
         st.k1 = i1
-        st.snap1 = (i1 == i0) and st.snap0 or read_stream_tick(st, i1)
+        if i1 == i0 then
+            st.snap1 = st.snap0
+        elseif i1 == i0 + 1 and st.snap0 then
+            st.snap1 = read_raw_tick(st, i1, st.snap0.by_id)
+        else
+            st.snap1 = read_stream_tick(st, i1, nil)
+        end
         return st.snap0, st.snap1, a
     end
 
