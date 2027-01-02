@@ -38,3 +38,23 @@ Key takeaway: `Q16_LUT` + `U16_LUT` + `uflags 3/4` + `Script.new_array` cut synt
 | Prior `RGBA8` (1 mip) | `36.00 MB` | ~`560 MB` | `763.10 MB` | - |
 | `v0.1.2` default `BC1` (11 mips + `1/256` UV gutter) | **`6.00 MB`** (`-6x`) | `530.05 MB` | `763.10 MB` | `7.28s` |
 | `v0.1.2` `BC1` + `--strip-mip0` (`402` textures trimmed) | `6.00 MB` | **`506.05 MB`** (`-24.0 MB`) | **`208.35 MB`** (`-72.7%`) | `7.90s` |
+
+## 4. Metric Glossary & Engine Baseline
+
+### What Each Metric Measures (and Why We Keep It Low)
+
+- **`Avg mod_ms`:** Mean milliseconds per rendered frame spent inside the mod (`update` + `render`). Adds straight to CPU frame time (~`1 ms` costs ~`11 FPS` when CPU-bound at `110 FPS`).
+- **`Peak mod_ms` (`med / steady max`):** Worst single-frame mod spike inside each 1-second window (excluding the initial `s0` terrain capture frame). Drives 1% low hitches and felt stutter (`7-10 ms` spikes in `v0.1.0` nearly double a 9 ms frame; `1.0 ms` in `v0.1.2` is below perceptible frame-time noise). Measured via Windows `os.clock()` (`1 ms` resolution).
+- **`FPS Cost`:** Estimated FPS delta (`est_norec_fps - actual_fps`). Acts as an upper bound: when GPU-bound, part of `mod_ms` overlaps with GPU wait.
+- **`bone_ms/s`:** Total milliseconds per second spent reading skeletal transforms and serializing `BIN2` bone records (main CPU hot path during combat).
+- **`sweep_ms/s`:** Total milliseconds per second spent scanning `World.units()` for newly spawned units, attachments, and static props.
+- **`io_ms/s`:** Total milliseconds per second spent writing buffered `.hd2r` packets to disk (`1 MB` `setvbuf` keeps median at `0.0 ms/s`).
+- **`Lua Alloc`:** Positive `collectgarbage("count")` delta per second (`KB/s`). Because Helldivers 2 runs all gameplay scripts inside one shared Lua 5.1 VM, high allocation churn (`12-13 MB/s` in `v0.1.0`/`v0.1.1`) triggers frequent incremental GC pauses and frame hitches.
+- **`Boned Units` (`med / max`):** Simultaneously tracked skeletal units (`active` + `canary-slept`). Capped in `v0.1.0`, completely uncapped in `v0.1.1+`.
+
+### Stingray Engine Baseline (Theoretical Floor)
+
+- **Runtime constraints:** Plain interpreted Lua 5.1 (`jit=0/0/0` - LuaJIT, `bit`, and `ffi` are absent from the engine).
+- **Bare C-bridge floor (`150` units, `120` ticks):** Calling only `Unit.alive`, `Unit.world_pose`, and `Unit.local_position`/`local_rotation` with zero Lua math, table writes, or I/O takes **`13.0 ms`** total (**`0.108 ms/tick`**, **`1.62 ms/s`**). This is the theoretical lower bound for reading those joints out of Stingray.
+- **Quantization micro-floor:** `Q16_LUT` lookup packing runs at **`1.75 ms/s`** (vs `2.75-3.00 ms/s` for per-bone Lua math quantization), nearly matching bare C-call speed.
+- **Gap to floor:** `v0.1.2-prealpha` completes the same `150`-unit benchmark in **`83.0 ms`** (**`0.692 ms/tick`**, **`16%` C-bridge efficiency**, or ~`6.4x` the bare C-call floor). The remaining cost is plain Lua 5.1 bytecode loop dispatch, sleep/delta checks, and string concatenation.
