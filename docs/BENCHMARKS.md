@@ -12,7 +12,7 @@ Same-planet live stress recordings (`F12` start/stop) logging 1-second windows v
 | Version | Steady Window | Median FPS | Avg `mod_ms` (med) | Peak `mod_ms` (med / steady max) | FPS Cost (med) | `bone_ms/s` (med) | `sweep_ms/s` (med) | `io_ms/s` (med) | Lua Alloc (med) | Boned Units (med / max) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | `v0.1.0-prealpha` | *pending* | - | - | - | - | - | - | - | - | - |
-| `v0.1.1-prealpha` | *pending* | - | - | - | - | - | - | - | - | - |
+| `v0.1.1-prealpha` (`645ee6b`) | `178s` | `109.2` | `1.197 ms/f` | `4.0 / 7.0 ms` | `15.57` | `n/a` | `n/a` | `n/a` | `12,536.9 KB/s` | `n/a` |
 | `v0.1.2-prealpha` (`f262c0c`) | `178s` | `111.1` | `0.301 ms/f` | `1.0 / 5.0 ms` | `3.76` | `19.0` | `3.0` | `0.0` | `940.6 KB/s` | `144 / 214` (`78+136`) |
 
 ## 2. Controlled Ship Synthetic Benchmark (150 Units, 120 Ticks)
