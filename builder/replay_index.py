@@ -40,13 +40,20 @@ def _iter_bin_tick_roots(payload, unit_rig_counts):
         if pos + 18 > end:
             break
         ix, iy, iz = struct.unpack_from("<3i", payload, pos)
-        pos += 18  # 12B root pos + 6B root rot
+        pos += 18  # 12B root pos + 6B root rot (uflags 0 and 3 end here)
         if pos > end:
             break
         yield uid, ix * 0.001, iy * 0.001, iz * 0.001
         if uflags == 1:
             n_pos, n_bones = unit_rig_counts.get(uid, (0, 0))
             pos += (n_pos + n_bones) * 6
+        elif uflags == 4:
+            n_pos, _ = unit_rig_counts.get(uid, (0, 0))
+            pos += n_pos * 6
+            if pos + 2 > end:
+                break
+            count = struct.unpack_from("<H", payload, pos)[0]
+            pos += 2 + count * 8
 
 
 def _iter_hd2r_records(rf):

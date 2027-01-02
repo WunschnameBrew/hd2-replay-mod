@@ -851,6 +851,11 @@ local player_mod = {
     shutdown = shutdown,
     on_world_reset = on_world_reset,
     is_busy = is_busy,
+    mod_root = MOD_ROOT,
+    set_notice = function(msg, secs)
+        play.notice = msg
+        play.notice_until = clock() + (secs or 4.0)
+    end,
 }
 
 -- Optional opt-in dev hook slot (gitignored under hooks/).
@@ -872,5 +877,9 @@ if type(HD2_MOD_ROOT) == 'string' and type(io_) == 'table' and type(io_.open) ==
         end
     end
 end
+
+_env.update = player_mod.update
+_env.render = player_mod.render
+_env.shutdown = player_mod.shutdown
 
 return player_mod

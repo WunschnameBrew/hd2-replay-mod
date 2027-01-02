@@ -26,6 +26,11 @@ local function read_i32(s, pos)
     return u
 end
 
+local function read_u16(s, pos)
+    local b0, b1 = byte(s, pos, pos + 1)
+    return b0 + b1 * 256
+end
+
 local function read_i16(s, pos)
     local b0, b1 = byte(s, pos, pos + 1)
     local u = b0 + b1 * 256
@@ -71,7 +76,59 @@ local function parse_bin_payload(raw, units_by_id, prev_by_id)
 
             local st = units_by_id[uid]
             local pa, ra = nil, nil
-            if uflags == 1 and st and st.rig then
+            if uflags == 3 then
+                local prev = prev_by_id and prev_by_id[uid] or nil
+                if prev then
+                    pa = prev.bpos
+                    ra = prev.brot
+                end
+            elseif uflags == 4 and st and st.rig then
+                local n_pos = st.rig.n_pos
+                local n_bones = #st.rig.names
+                local pbytes = n_pos * 6
+                if pos + pbytes + 1 <= stop_pos and n_bones > 0 then
+                    if n_pos > 0 then
+                        pa = {}
+                        for k = 0, n_pos - 1 do
+                            local off = pos + k * 6
+                            local base = k * 3
+                            pa[base + 1] = read_i16(raw, off) * 0.0005
+                            pa[base + 2] = read_i16(raw, off + 2) * 0.0005
+                            pa[base + 3] = read_i16(raw, off + 4) * 0.0005
+                        end
+                    end
+                    pos = pos + pbytes
+                    local count = read_u16(raw, pos)
+                    pos = pos + 2
+                    local need = count * 8
+                    if pos + need - 1 <= stop_pos then
+                        ra = {}
+                        local prev = prev_by_id and prev_by_id[uid] or nil
+                        local prev_brot = prev and prev.brot or nil
+                        if prev_brot then
+                            for k = 1, 4 * n_bones do ra[k] = prev_brot[k] end
+                        else
+                            for k = 0, n_bones - 1 do
+                                local base = k * 4
+                                ra[base + 1] = 0; ra[base + 2] = 0; ra[base + 3] = 0; ra[base + 4] = 1
+                            end
+                        end
+                        for c = 1, count do
+                            local j = read_u16(raw, pos)
+                            local bqx, bqy, bqz, bqw = unpack_q3(raw, pos + 2)
+                            pos = pos + 8
+                            if j >= 1 and j <= n_bones then
+                                local base = (j - 1) * 4
+                                ra[base + 1] = bqx; ra[base + 2] = bqy; ra[base + 3] = bqz; ra[base + 4] = bqw
+                            end
+                        end
+                    else
+                        break
+                    end
+                else
+                    break
+                end
+            elseif uflags == 1 and st and st.rig then
                 local n_pos = st.rig.n_pos
                 local n_bones = #st.rig.names
                 local need = (n_pos + n_bones) * 6

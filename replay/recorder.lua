@@ -18,12 +18,16 @@
 -- ============================================================================
 -- TUNABLE SETTINGS (edit & hit F6 in-game to apply immediately)
 -- ============================================================================
-local TICK_HZ           = 15    -- Animation sample rate (15 Hz -> smooth full-FPS slerp in-engine)
-local STATIC_PER_FRAME  = 300   -- Static map props dumped per frame on start (zero hitch)
-local SCAN_PER_FRAME    = 750   -- World units inspected per frame during discovery sweeps
-local SCAN_INTERVAL     = 1.0   -- Seconds between enemy discovery sweeps
-local TRACK_RADIUS      = 220.0 -- Enter tracking bubble around any active Helldiver (440m diameter)
-local RELEASE_RADIUS    = 260.0 -- Exit hysteresis radius to drop distant non-diver units cleanly
+local TICK_HZ             = 15    -- Animation sample rate (15 Hz -> smooth full-FPS slerp in-engine)
+local STATIC_PER_FRAME    = 150   -- Initial static map props per frame (auto-tunes via 0.8 ms budget)
+local SCAN_PER_FRAME      = 750   -- Initial world units inspected per discovery slice (auto-tunes)
+local SCAN_INTERVAL       = 1.5   -- Seconds between enemy discovery sweeps
+local BONE_RECHECK_INTERVAL = 2.0 -- Seconds between per-hash inactive-bone self-healing checks
+local STATIC_BATCH_MIN, STATIC_BATCH_MAX = 50, 400
+local SCAN_BATCH_MIN, SCAN_BATCH_MAX     = 250, 1200
+local BG_ADAPT_WIN        = 8     -- Slices per moving-average window (smooths 1 ms os.clock ticks)
+local TRACK_RADIUS        = 220.0 -- Enter tracking bubble around any active Helldiver (440m diameter)
+local RELEASE_RADIUS      = 260.0 -- Exit hysteresis radius to drop distant non-diver units cleanly
 
 -- ============================================================================
 -- SECTION 1: ENGINE IMPORTS & CACHED LOCALS
@@ -39,7 +43,7 @@ local io_ = rawget(G, 'io')
 local type, tostring, tonumber, pcall, pairs, ipairs = type, tostring, tonumber, pcall, pairs, ipairs
 local floor, min, max, abs = math_.floor, math_.min, math_.max, math_.abs
 local sub, upper, lower, fmt, char = string_.sub, string_.upper, string_.lower, string_.format, string_.char
-local sort, concat = table_.sort, table_.concat
+local sort, concat, unpack = table_.sort, table_.concat, rawget(G, 'unpack') or table_.unpack
 local clock = (type(os_) == 'table' and type(os_.clock) == 'function') and os_.clock or function() return 0 end
 
 local DUMP_DIR = ''
@@ -640,10 +644,11 @@ local function step_static_snapshot()
     local has_wpose = type(unit_api.world_pose) == 'function'
     local has_lscale = type(unit_api.local_scale) == 'function'
     local has_mscale = (m4_api and type(m4_api.scale) == 'function')
+    local limit = rec.static_batch or STATIC_PER_FRAME
     local processed = 0
     local out_buf = {}
 
-    while processed < STATIC_PER_FRAME do
+    while processed < limit do
         if not job.units then
             if job.li <= #job.levels then
                 local ok_u, lu = pcall(lvl_api.units, job.levels[job.li])
@@ -654,13 +659,15 @@ local function step_static_snapshot()
                 local ok_wu, wu = pcall(world_api.units, job.w)
                 job.units = (ok_wu and type(wu) == 'table') and wu or {}
                 job.ui = 1
+                -- Isolate the World.units allocation to its own frame before scanning props.
+                break
             else
                 break
             end
         end
         local lu = job.units
         local tc = temp_count_fn and temp_count_fn() or nil
-        while job.ui <= #lu and processed < STATIC_PER_FRAME do
+        while job.ui <= #lu and processed < limit do
             local u = lu[job.ui]
             job.ui = job.ui + 1
             processed = processed + 1
@@ -798,6 +805,7 @@ local function step_static_snapshot()
     if job.li > #job.levels and job.did_world and not job.units then
         rec.static_job = nil
     end
+    return processed
 end
 
 -- ============================================================================
@@ -865,19 +873,19 @@ local function start_discovery_sweep(w, cx, cy, cz, t_rel)
     rec.scan_job = { units = all_units, ui = 1, anim_cands = {} }
 end
 
+local DIVER_PROBE_NODES = { 'hips', 'spine1', 'head', 'cape1', 'r_hand' }
+local ENEMY_PROBE_NODES = { 'root', 'boss', 'pelvis', 'hips', 'turret', 'chest', 'chassi', 'spine1', 'head', 'cabin', 'body', 'weapon', 'backpack' }
+
 local function step_discovery_sweep(w, cx, cy, cz, now)
     local job = rec.scan_job
     if not job then
         if now >= rec.next_scan then
             start_discovery_sweep(w, cx, cy, cz, now - rec.start_t)
-            job = rec.scan_job
         end
-        if not job then return end
+        return 0
     end
 
     local unit_api, v3_api = S.Unit, S.Vector3
-    local DIVER_PROBE_NODES = { 'hips', 'spine1', 'head', 'cape1', 'r_hand' }
-    local ENEMY_PROBE_NODES = { 'root', 'boss', 'pelvis', 'hips', 'turret', 'chest', 'chassi', 'spine1', 'head', 'cabin', 'body', 'weapon', 'backpack' }
     local has_vis_api = (S.Mesh and type(unit_api.mesh) == 'function' and type(S.Mesh.visibility) == 'function')
     local has_node_api = (type(unit_api.has_node) == 'function')
     local has_nsg_api = (type(unit_api.num_scene_graph_items) == 'function')
@@ -900,7 +908,9 @@ local function step_discovery_sweep(w, cx, cy, cz, now)
     end
     local units = job.units
     local n_units = #units
-    local stop_i = min(n_units, job.ui + SCAN_PER_FRAME - 1)
+    local limit = rec.scan_batch or SCAN_PER_FRAME
+    local start_ui = job.ui
+    local stop_i = min(n_units, start_ui + limit - 1)
     local tc = temp_count_fn and temp_count_fn() or nil
 
     for i = job.ui, stop_i do
@@ -1198,10 +1208,52 @@ local function step_discovery_sweep(w, cx, cy, cz, now)
             end
         end
     end
+    return max(0, stop_i - start_ui + 1)
+end
+
+local function make_arr(n)
+    local sc = S.Script
+    if sc and type(sc.new_array) == 'function' then
+        local ok, a = pcall(sc.new_array, n)
+        if ok and type(a) == 'table' then return a end
+    end
+    return {}
 end
 
 -- Persistent scratch arrays reused across 15 Hz ticks to avoid Lua GC churn.
-local SCR = { cand = {}, diver_pos = {}, list_a = {}, list_b = {}, enemies = {}, u_parts = {}, b_parts = {}, rot_f = {} }
+local SCR = {
+    cand = make_arr(512),
+    diver_pos = make_arr(8),
+    list_a = make_arr(512),
+    list_b = make_arr(512),
+    u_parts = make_arr(512),
+    b_parts = make_arr(1024),
+    rot_f = make_arr(1024),
+    bytes = make_arr(32),
+}
+local Q16_Z = '\0\0'
+local Q16_MIN = char(1, 128)
+local Q16_MAX = char(255, 127)
+local Q16_LUT, U16_LUT = nil, nil
+
+local function ensure_luts()
+    if Q16_LUT then return Q16_LUT, U16_LUT end
+    local q = make_arr(65535)
+    for idx = 1, 65535 do
+        local n = idx - 32768
+        local u = (n < 0) and (n + 65536) or n
+        local lo = u % 256
+        q[idx] = char(lo, (u - lo) / 256)
+    end
+    local u16 = make_arr(1025)
+    for i = 0, 1024 do
+        local lo = i % 256
+        u16[i] = char(lo, (i - lo) / 256)
+    end
+    Q16_LUT, U16_LUT = q, u16
+    return q, u16
+end
+
 local BONE_PROF_SAMPLES = 30
 local KEYFRAME_INTERVAL = 30
 
@@ -1220,43 +1272,64 @@ local function pack_u32(v)
     return char(b0, b1, b2, b3)
 end
 
-local function pack_i32(v)
-    if v ~= v then v = 0 else v = floor(v + 0.5) end
-    if v > 2147483647 then v = 2147483647 elseif v < -2147483647 then v = -2147483647 end
-    if v < 0 then v = v + 4294967296 end
-    return pack_u32(v)
-end
+local function put_root_bytes(buf, off, uid, uflags, rx, ry, rz, qx, qy, qz, qw)
+    local u = floor(uid)
+    if u < 0 then u = 0 end
+    local b0 = u % 256; u = (u - b0) / 256
+    local b1 = u % 256; u = (u - b1) / 256
+    local b2 = u % 256; local b3 = ((u - b2) / 256) % 256
+    buf[off + 1], buf[off + 2], buf[off + 3], buf[off + 4] = b0, b1, b2, b3
+    buf[off + 5] = uflags
 
-local function quant_i16_u16(v, scale)
-    if v ~= v then return 0 end
-    local n = floor(v * scale + 0.5)
-    if n > 32767 then n = 32767 elseif n < -32767 then n = -32767 end
-    if n < 0 then n = n + 65536 end
-    return n
-end
+    local vx = rx * 1000.0
+    if vx ~= vx then vx = 0 else vx = floor(vx + 0.5) end
+    if vx > 2147483647 then vx = 2147483647 elseif vx < -2147483647 then vx = -2147483647 end
+    if vx < 0 then vx = vx + 4294967296 end
+    b0 = vx % 256; vx = (vx - b0) / 256
+    b1 = vx % 256; vx = (vx - b1) / 256
+    b2 = vx % 256; b3 = ((vx - b2) / 256) % 256
+    buf[off + 6], buf[off + 7], buf[off + 8], buf[off + 9] = b0, b1, b2, b3
 
-local function pack_p3_i16(x, y, z)
-    local nx = quant_i16_u16(x, 2000.0)
-    local ny = quant_i16_u16(y, 2000.0)
-    local nz = quant_i16_u16(z, 2000.0)
-    local xlo = nx % 256; local ylo = ny % 256; local zlo = nz % 256
-    return char(xlo, (nx - xlo) / 256, ylo, (ny - ylo) / 256, zlo, (nz - zlo) / 256)
-end
+    local vy = ry * 1000.0
+    if vy ~= vy then vy = 0 else vy = floor(vy + 0.5) end
+    if vy > 2147483647 then vy = 2147483647 elseif vy < -2147483647 then vy = -2147483647 end
+    if vy < 0 then vy = vy + 4294967296 end
+    b0 = vy % 256; vy = (vy - b0) / 256
+    b1 = vy % 256; vy = (vy - b1) / 256
+    b2 = vy % 256; b3 = ((vy - b2) / 256) % 256
+    buf[off + 10], buf[off + 11], buf[off + 12], buf[off + 13] = b0, b1, b2, b3
 
-local function pack_q3(qx, qy, qz, qw)
+    local vz = rz * 1000.0
+    if vz ~= vz then vz = 0 else vz = floor(vz + 0.5) end
+    if vz > 2147483647 then vz = 2147483647 elseif vz < -2147483647 then vz = -2147483647 end
+    if vz < 0 then vz = vz + 4294967296 end
+    b0 = vz % 256; vz = (vz - b0) / 256
+    b1 = vz % 256; vz = (vz - b1) / 256
+    b2 = vz % 256; b3 = ((vz - b2) / 256) % 256
+    buf[off + 14], buf[off + 15], buf[off + 16], buf[off + 17] = b0, b1, b2, b3
+
     -- Normalize sign so qw >= 0, then pack smallest-3 (qx, qy, qz) as int16.
     if qw < 0 then qx, qy, qz = -qx, -qy, -qz end
-    local nx = quant_i16_u16(qx, 32767.0)
-    local ny = quant_i16_u16(qy, 32767.0)
-    local nz = quant_i16_u16(qz, 32767.0)
+    local nx = (qx ~= qx) and 0 or floor(qx * 32767.0 + 0.5)
+    if nx > 32767 then nx = 32767 elseif nx < -32767 then nx = -32767 end
+    if nx < 0 then nx = nx + 65536 end
+    local ny = (qy ~= qy) and 0 or floor(qy * 32767.0 + 0.5)
+    if ny > 32767 then ny = 32767 elseif ny < -32767 then ny = -32767 end
+    if ny < 0 then ny = ny + 65536 end
+    local nz = (qz ~= qz) and 0 or floor(qz * 32767.0 + 0.5)
+    if nz > 32767 then nz = 32767 elseif nz < -32767 then nz = -32767 end
+    if nz < 0 then nz = nz + 65536 end
     local xlo = nx % 256; local ylo = ny % 256; local zlo = nz % 256
-    return char(xlo, (nx - xlo) / 256, ylo, (ny - ylo) / 256, zlo, (nz - zlo) / 256)
+    buf[off + 18], buf[off + 19] = xlo, (nx - xlo) / 256
+    buf[off + 20], buf[off + 21] = ylo, (ny - ylo) / 256
+    buf[off + 22], buf[off + 23] = zlo, (nz - zlo) / 256
+    return off + 23
 end
 
 local function pack_root_bin(uid, uflags, rx, ry, rz, qx, qy, qz, qw)
-    return pack_u32(uid) .. char(uflags)
-        .. pack_i32(rx * 1000.0) .. pack_i32(ry * 1000.0) .. pack_i32(rz * 1000.0)
-        .. pack_q3(qx, qy, qz, qw)
+    local buf = SCR.bytes
+    put_root_bytes(buf, 0, uid, uflags, rx, ry, rz, qx, qy, qz, qw)
+    return char(unpack(buf, 1, 23))
 end
 
 local function rebuild_prof_indices(prof, n_nodes)
@@ -1277,12 +1350,55 @@ local function rebuild_prof_indices(prof, n_nodes)
     prof.ver = (prof.ver or 0) + 1
 end
 
-local function write_unit_bones(e, u, lpos_fn, lrot_fn, v3_elems, q_elems, bp, rf)
+local function write_unit_bones(e, u, lpos_fn, lrot_fn, v3_elems, q_elems, rf, is_kf, t_rel)
     local nodes = e.nodes
     local n_nodes = #nodes
     local n_pos = e.n_pos or 0
-    bp[1] = pack_root_bin(e.id, 1, e.rx, e.ry, e.rz, e.qx, e.qy, e.qz, e.qw)
-    local nb = 1
+    local bp = SCR.b_parts
+    local q16, u16 = ensure_luts()
+
+    local prof = nil
+    if not e.is_diver and e.hash then
+        local bp_map = rec.bone_prof
+        prof = bp_map[e.hash]
+        if not prof then
+            prof = { n_nodes = n_nodes, samples = 0, locked = false, moved = {}, active_idx = nil }
+            bp_map[e.hash] = prof
+        elseif prof.locked and prof.n_nodes == n_nodes and e.bone_init and t_rel and t_rel >= (prof.next_recheck or 0) then
+            prof.next_recheck = t_rel + BONE_RECHECK_INTERVAL
+            -- Promote any previously static joint that started moving after initial rig lock.
+            local bref_rc = e.bone_init
+            local added = false
+            local r_tc = temp_count_fn and temp_count_fn() or nil
+            for j = 1, n_nodes do
+                if not prof.moved[j] then
+                    local lr = lrot_fn(u, nodes[j])
+                    if lr then
+                        local bqx, bqy, bqz, bqw = q_elems(lr)
+                        if bqx == bqx then
+                            local roff = (j - 1) * 4
+                            local d = abs(bqx - bref_rc[roff + 1]) + abs(bqy - bref_rc[roff + 2])
+                                + abs(bqz - bref_rc[roff + 3]) + abs(bqw - bref_rc[roff + 4])
+                            if d > 0.005 then
+                                prof.moved[j] = true
+                                added = true
+                            end
+                        end
+                    end
+                end
+            end
+            if r_tc then set_temp_count_fn(r_tc) end
+            if added then
+                rebuild_prof_indices(prof, n_nodes)
+            end
+        end
+    end
+
+    local use_delta = (not is_kf) and (e.has_full_kf == true) and prof and prof.locked
+        and prof.n_nodes == n_nodes and prof.active_idx and (#prof.active_idx * 8 + 2 < n_nodes * 6)
+    bp[1] = pack_root_bin(e.id, use_delta and 4 or 1, e.rx, e.ry, e.rz, e.qx, e.qy, e.qz, e.qw)
+    local np = 1
+
     for j = 1, n_pos do
         local lp = lpos_fn(u, nodes[j])
         local px, py, pz = 0, 0, 0
@@ -1295,26 +1411,54 @@ local function write_unit_bones(e, u, lpos_fn, lrot_fn, v3_elems, q_elems, bp, r
         if j == 1 then
             e.lp1x, e.lp1y, e.lp1z = px, py, pz
         end
-        nb = nb + 1
-        bp[nb] = pack_p3_i16(px, py, pz)
+        bp[np + 1] = q16[floor(px * 2000.0 + 32768.5)] or (px > 0 and Q16_MAX or (px < 0 and Q16_MIN or Q16_Z))
+        bp[np + 2] = q16[floor(py * 2000.0 + 32768.5)] or (py > 0 and Q16_MAX or (py < 0 and Q16_MIN or Q16_Z))
+        bp[np + 3] = q16[floor(pz * 2000.0 + 32768.5)] or (pz > 0 and Q16_MAX or (pz < 0 and Q16_MIN or Q16_Z))
+        np = np + 3
     end
 
-    local prof = nil
-    if not e.is_diver and e.hash then
-        local bp_map = rec.bone_prof
-        prof = bp_map[e.hash]
-        if not prof then
-            prof = { n_nodes = n_nodes, samples = 0, locked = false, moved = {}, active_idx = nil }
-            bp_map[e.hash] = prof
-        end
-    end
-
-    local base_rot = nb
+    local base_rot = np
     local bref = e.bone_init
-    local bref_bin = e.bone_init_bin
-    if prof and prof.locked and prof.n_nodes == n_nodes and bref_bin then
-        for k = 1, n_nodes do
-            bp[base_rot + k] = bref_bin[k]
+    local bref_q = e.bone_init_q
+    if use_delta then
+        local aidx = prof.active_idx
+        local n_act = #aidx
+        bp[np + 1] = u16[n_act] or char(n_act % 256, floor(n_act / 256))
+        np = np + 1
+        for ai = 1, n_act do
+            local j = aidx[ai]
+            local roff = (j - 1) * 4
+            local rx, ry, rz, rw
+            local lr = lrot_fn(u, nodes[j])
+            if lr then
+                local bqx, bqy, bqz, bqw = q_elems(lr)
+                if bqx == bqx then
+                    rx, ry, rz, rw = bqx, bqy, bqz, bqw
+                end
+            end
+            if not rx then
+                if bref then
+                    rx, ry, rz, rw = bref[roff + 1], bref[roff + 2], bref[roff + 3], bref[roff + 4]
+                else
+                    rx, ry, rz, rw = 0, 0, 0, 1
+                end
+            end
+            rf[roff + 1] = rx; rf[roff + 2] = ry; rf[roff + 3] = rz; rf[roff + 4] = rw
+            local qx, qy, qz = rx, ry, rz
+            if rw < 0 then qx, qy, qz = -qx, -qy, -qz end
+            bp[np + 1] = u16[j] or char(j % 256, floor(j / 256))
+            bp[np + 2] = q16[floor(qx * 32767.0 + 32768.5)] or (qx > 0 and Q16_MAX or (qx < 0 and Q16_MIN or Q16_Z))
+            bp[np + 3] = q16[floor(qy * 32767.0 + 32768.5)] or (qy > 0 and Q16_MAX or (qy < 0 and Q16_MIN or Q16_Z))
+            bp[np + 4] = q16[floor(qz * 32767.0 + 32768.5)] or (qz > 0 and Q16_MAX or (qz < 0 and Q16_MIN or Q16_Z))
+            np = np + 4
+        end
+        return concat(bp, '', 1, np), false
+    end
+
+    if prof and prof.locked and prof.n_nodes == n_nodes and bref_q then
+        local n_rot_q = n_nodes * 3
+        for k = 1, n_rot_q do
+            bp[base_rot + k] = bref_q[k]
         end
         local aidx = prof.active_idx
         for ai = 1, #aidx do
@@ -1324,9 +1468,14 @@ local function write_unit_bones(e, u, lpos_fn, lrot_fn, v3_elems, q_elems, bp, r
             local lr = lrot_fn(u, nodes[j])
             if lr then
                 local bqx, bqy, bqz, bqw = q_elems(lr)
-                if type(bqx) == 'number' and bqx == bqx then
+                if bqx == bqx then
                     rx, ry, rz, rw = bqx, bqy, bqz, bqw
-                    bp[base_rot + j] = pack_q3(rx, ry, rz, rw)
+                    local qx, qy, qz = rx, ry, rz
+                    if rw < 0 then qx, qy, qz = -qx, -qy, -qz end
+                    local qoff = base_rot + (j - 1) * 3
+                    bp[qoff + 1] = q16[floor(qx * 32767.0 + 32768.5)] or (qx > 0 and Q16_MAX or (qx < 0 and Q16_MIN or Q16_Z))
+                    bp[qoff + 2] = q16[floor(qy * 32767.0 + 32768.5)] or (qy > 0 and Q16_MAX or (qy < 0 and Q16_MIN or Q16_Z))
+                    bp[qoff + 3] = q16[floor(qz * 32767.0 + 32768.5)] or (qz > 0 and Q16_MAX or (qz < 0 and Q16_MIN or Q16_Z))
                 end
             end
             if not rx then
@@ -1338,39 +1487,44 @@ local function write_unit_bones(e, u, lpos_fn, lrot_fn, v3_elems, q_elems, bp, r
             end
             rf[roff + 1] = rx; rf[roff + 2] = ry; rf[roff + 3] = rz; rf[roff + 4] = rw
         end
-        return base_rot + n_nodes
+        return concat(bp, '', 1, base_rot + n_rot_q), true
     end
 
     local init_now = (not bref)
     if init_now then
-        bref = {}
-        bref_bin = {}
+        bref = make_arr(n_nodes * 4)
+        bref_q = make_arr(n_nodes * 3)
         e.bone_init = bref
-        e.bone_init_bin = bref_bin
+        e.bone_init_q = bref_q
     end
     for j = 1, n_nodes do
         local rx, ry, rz, rw = 0, 0, 0, 1
         local lr = lrot_fn(u, nodes[j])
         if lr then
             local bqx, bqy, bqz, bqw = q_elems(lr)
-            if type(bqx) == 'number' and bqx == bqx then
+            if bqx == bqx then
                 rx, ry, rz, rw = bqx, bqy, bqz, bqw
             end
         end
         local off = (j - 1) * 4
         rf[off + 1] = rx; rf[off + 2] = ry; rf[off + 3] = rz; rf[off + 4] = rw
-        local qbin = pack_q3(rx, ry, rz, rw)
+        local qx, qy, qz = rx, ry, rz
+        if rw < 0 then qx, qy, qz = -qx, -qy, -qz end
+        local sx = q16[floor(qx * 32767.0 + 32768.5)] or (qx > 0 and Q16_MAX or (qx < 0 and Q16_MIN or Q16_Z))
+        local sy = q16[floor(qy * 32767.0 + 32768.5)] or (qy > 0 and Q16_MAX or (qy < 0 and Q16_MIN or Q16_Z))
+        local sz = q16[floor(qz * 32767.0 + 32768.5)] or (qz > 0 and Q16_MAX or (qz < 0 and Q16_MIN or Q16_Z))
+        bp[np + 1], bp[np + 2], bp[np + 3] = sx, sy, sz
+        np = np + 3
         if init_now then
             bref[off + 1] = rx; bref[off + 2] = ry; bref[off + 3] = rz; bref[off + 4] = rw
-            bref_bin[j] = qbin
+            local qoff = (j - 1) * 3
+            bref_q[qoff + 1], bref_q[qoff + 2], bref_q[qoff + 3] = sx, sy, sz
         elseif prof and not prof.locked and prof.n_nodes == n_nodes then
             local d = abs(rx - bref[off + 1]) + abs(ry - bref[off + 2]) + abs(rz - bref[off + 3]) + abs(rw - bref[off + 4])
             if d > 0.002 and not prof.moved[j] then
                 prof.moved[j] = true
             end
         end
-        nb = nb + 1
-        bp[nb] = qbin
     end
 
     -- Lock rigs after sample window, once per tick, even with 0 moved bones.
@@ -1381,10 +1535,11 @@ local function write_unit_bones(e, u, lpos_fn, lrot_fn, v3_elems, q_elems, bp, r
             if prof.samples >= BONE_PROF_SAMPLES then
                 rebuild_prof_indices(prof, n_nodes)
                 prof.locked = true
+                prof.next_recheck = (t_rel or 0) + BONE_RECHECK_INTERVAL
             end
         end
     end
-    return nb
+    return concat(bp, '', 1, np), true
 end
 
 local function start_tick_job(w, now, cx, cy, cz, fx, fy, fz)
@@ -1508,8 +1663,10 @@ local function start_tick_job(w, now, cx, cy, cz, fx, fy, fz)
     rec.tracked_list = alive_list
     rec.proj_count = live_proj
 
-    -- Reserve 1 frame for start_tick_job so step_tick_job starts on the next frame.
-    local frames_per_tick = max(1, floor((1.0 / TICK_HZ) / (rec.ema_dt or (1.0 / 60.0))) - 1)
+    -- Reserve 1 frame for start_tick_job and 1 frame for background sweep/static work when FPS >= 60.
+    local total_frames = floor((1.0 / TICK_HZ) / (rec.ema_dt or (1.0 / 60.0)))
+    local bg_reserve = (total_frames >= 4) and 1 or 0
+    local frames_per_tick = max(1, total_frames - 1 - bg_reserve)
     local dyn_batch = max(1, floor((n_alive + frames_per_tick - 1) / frames_per_tick))
 
     rec.tick_job = {
@@ -1527,11 +1684,9 @@ local function start_tick_job(w, now, cx, cy, cz, fx, fy, fz)
     }
 end
 
-local function can_sleep_boned(e, u, prof, lpos_fn, lrot_fn, v3_elems, q_elems)
+local function bones_unchanged(e, u, prof, lpos_fn, lrot_fn, v3_elems, q_elems)
     if e.is_diver or not (prof and prof.locked and prof.n_nodes == #e.nodes) then return false end
-    if not (e.cached_bone_bin and e.lrx) then return false end
-    if abs(e.rx - e.lrx) + abs(e.ry - e.lry) + abs(e.rz - e.lrz) >= 0.004 then return false end
-    if abs(e.qx - e.lqx) + abs(e.qy - e.lqy) + abs(e.qz - e.lqz) + abs(e.qw - e.lqw) >= 0.002 then return false end
+    if not (e.has_full_kf and e.cached_bone_bin and e.lrx) then return false end
     local nodes = e.nodes
     if (e.n_pos or 0) > 0 then
         local lp = lpos_fn(u, nodes[1])
@@ -1575,7 +1730,6 @@ local function step_tick_job(w)
 
     local list = job.list
     local u_parts = SCR.u_parts
-    local bp = SCR.b_parts
     local rf = SCR.rot_f
     local start_i = job.i
     local end_i = min(job.n, start_i + job.batch - 1)
@@ -1601,7 +1755,11 @@ local function step_tick_job(w)
             end
             if do_bones then
                 local prof = (not e.is_diver and e.hash) and bp_map[e.hash] or nil
-                if can_sleep_boned(e, e.u, prof, lpos_fn, lrot_fn, v3_elems, q_elems) then
+                local root_same = (e.lrx ~= nil)
+                    and abs(e.rx - e.lrx) + abs(e.ry - e.lry) + abs(e.rz - e.lrz) < 0.004
+                    and abs(e.qx - e.lqx) + abs(e.qy - e.lqy) + abs(e.qz - e.lqz) + abs(e.qw - e.lqw) < 0.002
+                local bsame = bones_unchanged(e, e.u, prof, lpos_fn, lrot_fn, v3_elems, q_elems)
+                if bsame and root_same and (not is_kf or e.cached_root_fresh) then
                     slept_count = slept_count + 1
                     n_up = n_up + 1
                     if is_kf then
@@ -1614,11 +1772,23 @@ local function step_tick_job(w)
                         end
                         u_parts[n_up] = sb
                     end
+                elseif bsame and not root_same and not is_kf then
+                    slept_count = slept_count + 1
+                    n_up = n_up + 1
+                    u_parts[n_up] = pack_root_bin(e.id, 3, e.rx, e.ry, e.rz, e.qx, e.qy, e.qz, e.qw)
+                    e.lrx, e.lry, e.lrz = e.rx, e.ry, e.rz
+                    e.lqx, e.lqy, e.lqz, e.lqw = e.qx, e.qy, e.qz, e.qw
+                    e.cached_root_fresh = false
                 else
                     boned_count = boned_count + 1
-                    local nb = write_unit_bones(e, e.u, lpos_fn, lrot_fn, v3_elems, q_elems, bp, rf)
-                    local bbin = concat(bp, '', 1, nb)
-                    e.cached_bone_bin = bbin
+                    local bbin, is_full = write_unit_bones(e, e.u, lpos_fn, lrot_fn, v3_elems, q_elems, rf, is_kf, job.t_rel)
+                    if is_full then
+                        e.cached_bone_bin = bbin
+                        e.has_full_kf = true
+                        e.cached_root_fresh = true
+                    else
+                        e.cached_root_fresh = false
+                    end
                     e.lrx, e.lry, e.lrz = e.rx, e.ry, e.rz
                     e.lqx, e.lqy, e.lqz, e.lqw = e.qx, e.qy, e.qz, e.qw
                     if prof and prof.locked and prof.canaries then
@@ -1735,6 +1905,7 @@ local function start_recording(w, now)
     rec.last_slept = 0
     rec.next_tick = now
     rec.next_scan = now
+    rec.last_bg_t = now
     rec.next_id = 1
     rec.rigs = {}
     rec.tracked = {}
@@ -1751,11 +1922,16 @@ local function start_recording(w, now)
     rec.static_done = 0
     rec.tick_job = nil
     rec.bone_prof = {}
+    rec.static_batch = STATIC_PER_FRAME
+    rec.scan_batch = SCAN_PER_FRAME
+    rec.st_acc_ms, rec.st_acc_n = 0, 0
+    rec.sc_acc_ms, rec.sc_acc_n = 0, 0
     rec.ema_dt = 1.0 / 60.0
     rec.err_logged = 0
     rec.notice = nil
 
     write_line(fmt('INIT|%d|%s|BIN2', TICK_HZ, ts))
+    ensure_luts()
     init_temp_pool()
     rec.start_terrain(now)
 end
@@ -1841,6 +2017,56 @@ function render()
     end
 end
 
+local function adapt_bg_batch(cur, min_b, max_b, acc_ms, acc_n, dt_ms)
+    acc_ms = acc_ms + dt_ms
+    acc_n = acc_n + 1
+    if acc_n < BG_ADAPT_WIN then
+        return cur, acc_ms, acc_n
+    end
+    local avg = acc_ms / acc_n
+    if avg > 1.0 then
+        cur = max(min_b, floor(cur * 0.75))
+    elseif avg < 0.5 then
+        cur = min(max_b, floor(cur * 1.25))
+    end
+    return cur, 0, 0
+end
+
+local function run_bg_work(w, cx, cy, cz, now, prof)
+    local tp0 = clock()
+    -- Run at most one background step per frame so sweep, static dump, and tick work do not stack.
+    if rec.static_pending and not rec.terrain and rec.first_scan_done then
+        rec.static_pending = false
+        pcall(start_static_snapshot, w)
+    elseif rec.scan_job or now >= rec.next_scan then
+        local ok_bg, n_done = pcall(step_discovery_sweep, w, cx, cy, cz, now)
+        local dt_ms = (clock() - tp0) * 1000.0
+        if ok_bg and type(n_done) == 'number' and n_done >= (rec.scan_batch or SCAN_PER_FRAME) then
+            rec.scan_batch, rec.sc_acc_ms, rec.sc_acc_n = adapt_bg_batch(
+                rec.scan_batch or SCAN_PER_FRAME, SCAN_BATCH_MIN, SCAN_BATCH_MAX, rec.sc_acc_ms or 0, rec.sc_acc_n or 0, dt_ms)
+        end
+        rec.last_bg_t = now
+        if prof then rec.prof_sweep_ms = (rec.prof_sweep_ms or 0) + dt_ms end
+        return
+    elseif rec.static_job then
+        local ok_bg, n_done = pcall(step_static_snapshot)
+        local dt_ms = (clock() - tp0) * 1000.0
+        if ok_bg and type(n_done) == 'number' and n_done >= (rec.static_batch or STATIC_PER_FRAME) then
+            rec.static_batch, rec.st_acc_ms, rec.st_acc_n = adapt_bg_batch(
+                rec.static_batch or STATIC_PER_FRAME, STATIC_BATCH_MIN, STATIC_BATCH_MAX, rec.st_acc_ms or 0, rec.st_acc_n or 0, dt_ms)
+        end
+        rec.last_bg_t = now
+        if prof then rec.prof_sweep_ms = (rec.prof_sweep_ms or 0) + dt_ms end
+        return
+    else
+        return
+    end
+    rec.last_bg_t = now
+    if prof then
+        rec.prof_sweep_ms = (rec.prof_sweep_ms or 0) + (clock() - tp0) * 1000.0
+    end
+end
+
 function update(dt)
     local now = clock()
     if type(dt) == 'number' and dt > 0.001 and dt < 0.25 then
@@ -1866,18 +2092,6 @@ function update(dt)
 
     if rec.on and w then
         local cx, cy, cz, fx, fy, fz = get_camera_pose(w, now)
-        local tp0 = prof and clock() or 0
-        pcall(step_discovery_sweep, w, cx, cy, cz, now)
-
-        -- Defer static level snapshot until terrain capture completes and initial attachments are registered.
-        if rec.static_pending and not rec.terrain and rec.first_scan_done then
-            rec.static_pending = false
-            pcall(start_static_snapshot, w)
-        end
-        if rec.static_job then
-            pcall(step_static_snapshot)
-        end
-        if prof then rec.prof_sweep_ms = (clock() - tp0) * 1000.0 end
 
         if not rec.tick_job and now >= rec.next_tick then
             rec.next_tick = now + (1.0 / TICK_HZ)
@@ -1896,6 +2110,12 @@ function update(dt)
                 rec.tick_job = nil
             end
             if prof then rec.prof_tick_ms = rec.prof_tick_ms + (clock() - tp1b) * 1000.0 end
+            -- Starvation fallback when frame rate drops below 60 FPS and no free inter-tick frame exists.
+            if now - (rec.last_bg_t or 0) >= 0.25 then
+                run_bg_work(w, cx, cy, cz, now, prof)
+            end
+        else
+            run_bg_work(w, cx, cy, cz, now, prof)
         end
 
         local elapsed = floor(now - rec.start_t)
@@ -1967,6 +2187,13 @@ local rec_mod = {
             rec.prof_p1_ms or 0, rec.prof_bone_ms or 0, rec.prof_io_ms or 0,
             rec.last_boned or 0, rec.last_slept or 0
     end,
+    _bench = {
+        rec = rec,
+        track_unit = track_unit,
+        start_tick = start_tick_job,
+        step_tick = step_tick_job,
+        init_temp_pool = init_temp_pool,
+    },
 }
 
 -- Optional opt-in dev hook slot (gitignored under hooks/).
