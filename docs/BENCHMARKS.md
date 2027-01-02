@@ -5,9 +5,9 @@ Performance measurements collected on **Ryzen 7 7800X3D + RX 7900 GRE** (Windows
 - **Engine baseline note:** Helldivers 2 Stingray runs plain Lua 5.1 (`jit=0/0/0` - LuaJIT, `bit`, and `ffi` are absent).
 - **FPS cost definition:** `est_norec_fps = 1000 / max(0.1, avg_dt_ms - avg_mod_ms)`, `fps_cost = est_norec_fps - actual_fps`. Track `avg_mod_ms` and `peak_mod_ms` alongside `fps_cost`, since GPU-bound frames overlap part of `mod_ms` with GPU wait.
 
-## 1. Version Comparison (Solo Bot Planet, ~3-Minute Live Drops)
+## 1. Version Comparison (Solo Difficulty 10 Bot Planet, ~3-Minute Live Drops)
 
-Same-planet live stress recordings (`F12` start/stop) logging 1-second windows via `hooks\recorder_hook.lua` (`s0` initial capture frame excluded from steady medians):
+Same-planet live **Difficulty 10 (Super Helldive)** Automaton stress recordings (`F12` start/stop, not low-difficulty D1) logging 1-second windows via `hooks\recorder_hook.lua` (`s0` initial capture frame excluded from steady medians):
 
 | Version | Steady Window | Median FPS | Avg `mod_ms` (med) | Peak `mod_ms` (med / steady max) | FPS Cost (med) | `bone_ms/s` (med) | `sweep_ms/s` (med) | `io_ms/s` (med) | Lua Alloc (med) | Boned Units (med / max) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -15,7 +15,7 @@ Same-planet live stress recordings (`F12` start/stop) logging 1-second windows v
 | `v0.1.1-prealpha` (`645ee6b`) | `178s` | `109.2` | `1.197 ms/f` | `4.0 / 7.0 ms` | `15.57` | `n/a` | `n/a` | `n/a` | `12,536.9 KB/s` | `n/a` |
 | `v0.1.2-prealpha` (`f262c0c`) | `178s` | `111.1` | `0.301 ms/f` | `1.0 / 5.0 ms` | `3.76` | `19.0` | `3.0` | `0.0` | `940.6 KB/s` | `144 / 214` (`78+136`) |
 
-Key takeaways: `v0.1.0` capped units/bones (giving lower avg `mod_ms` than uncapped `v0.1.1`), yet still hit `7.0 ms` median / `10.0 ms` steady-max frame spikes (`110 ms` initial capture hitch) and `13.1 MB/s` Lua GC churn every second. `v0.1.2-prealpha` stays 100% uncapped while cutting `avg_mod_ms` to `0.301 ms/f` (**4.0x** faster than `v0.1.1`, **2.7x** faster than capped `v0.1.0`), median frame spikes to `1.0 ms` (**7.0x** lower than `v0.1.0`, **4.0x** lower than `v0.1.1`), and Lua GC churn to `940.6 KB/s` (**13.9x** lower than `v0.1.0`).
+Key takeaways: `v0.1.0` capped units/bones (giving lower avg `mod_ms` than uncapped `v0.1.1`), yet still hit `7.0 ms` median / `10.0 ms` steady-max frame spikes (`110 ms` initial capture hitch) and `13.1 MB/s` Lua GC churn every second. `v0.1.2-prealpha` stays 100% uncapped while cutting `avg_mod_ms` to `0.301 ms/f` (**4.0x** faster than `v0.1.1`, **2.7x** faster than capped `v0.1.0`), median frame spikes to `1.0 ms` (**7.0x** lower than `v0.1.0`, **4.0x** lower than `v0.1.1`), and Lua GC churn to `940.6 KB/s` (**13.9x** lower than `v0.1.0`). Larger 4-player D10 load stability was also verified (`19.4m` full mission, `397` peak boned units, `0` crashes on `dev` `3077336` at `0.63 ms/f` / `2.0 ms` peak prior to `#1-#4` + `Q16_LUT`).
 
 ## 2. Controlled Ship Synthetic Benchmark (150 Units, 120 Ticks)
 
