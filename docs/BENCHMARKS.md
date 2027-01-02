@@ -7,7 +7,7 @@ Performance measurements collected on **Ryzen 7 7800X3D + RX 7900 GRE** (Windows
 
 ## 1. Version Comparison (Solo Difficulty 10 Bot Planet, ~3-Minute Live Drops)
 
-Same-planet live **Difficulty 10 (Super Helldive)** Automaton stress recordings (`F12` start/stop, not low-difficulty D1) logging 1-second windows via `hooks\recorder_hook.lua` (`s0` initial capture frame excluded from steady medians):
+Same-planet live **Difficulty 10 (Super Helldive)** Automaton stress recordings (`F12` start/stop) logging 1-second windows via `hooks\recorder_hook.lua` (`s0` initial capture frame excluded from steady medians):
 
 | Version | Steady Window | Median FPS | Avg `mod_ms` (med) | Peak `mod_ms` (med / steady max) | FPS Cost (med) | `bone_ms/s` (med) | `sweep_ms/s` (med) | `io_ms/s` (med) | Lua Alloc (med) | Boned Units (med / max) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|

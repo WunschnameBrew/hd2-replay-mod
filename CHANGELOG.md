@@ -2,9 +2,10 @@
 
 All notable changes to **HD2ReplayMod** are documented in this file.
 
-## [Unreleased]
+## [0.1.2-prealpha] - 2027-01-02
 
 ### Added & Performance
+- Added [docs/BENCHMARKS.md](docs/BENCHMARKS.md) documenting the 3-way Difficulty 10 Automaton comparison (`v0.1.0` vs `v0.1.1` vs `v0.1.2`), the 150-unit Ship synthetic progression, offline `patch_1` size numbers, and the Stingray plain Lua 5.1 engine floor.
 - Binary `.hd2r` v2 (`BIN2`) tick format across `replay\recorder.lua`, `builder\replay_index.py`, `replay\player\parser.lua`, and `replay\player.lua` (opened in `'wb'`/`'rb'` binary mode, fully backwards compatible with legacy ASCII `T|` replays):
   - Replaces ASCII float ticks with compact `B` binary records using smallest-3 `int16` quaternions, `int32` millimeter roots, `int16` 0.5mm local bone positions, 5-byte `SAME_AS_PREV` markers for motionless units, and 2-second keyframes (`~148 MB/min` -> `~16.4 MB/min`, `59.6 MB` for a ~3.6m fight).
 - Canary-bone sleep (`can_sleep_boned`) in `replay\recorder.lua`: skips reading remaining bones on locked enemy rigs whose root and up to 3 canary bones did not move since the last tick, while preserving full 15 Hz fidelity on all moving units and Helldivers.
