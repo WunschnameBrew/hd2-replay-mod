@@ -6,4 +6,7 @@ if "%~1"=="" (
 ) else (
     python "%~dp0loader\build_loader.py" --uninstall --game-data "%~1"
 )
-exit /b %errorlevel%
+set "RC=%errorlevel%"
+echo.
+pause
+exit /b %RC%

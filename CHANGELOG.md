@@ -17,6 +17,9 @@ All notable changes to **HD2ReplayMod** are documented in this file.
 - Active-bone-only (`uflags == 4`) and root-only-moved (`uflags == 3`) `BIN2` delta records across `replay\recorder.lua`, `replay\player\parser.lua`, and `builder\replay_index.py` (cuts synthetic packet size by `-38.6%` and removes sub-unit quantization wobble on stationary torso bones while preserving 2s full keyframes).
 - `Script.new_array` scratch pre-allocation and lazy 2-byte `Q16_LUT` / `U16_LUT` lookup tables in `replay\recorder.lua` (cuts 150-unit synthetic tick time `1.192 -> 0.767 ms/tick`, `-35.7%`, and `bone_ms_s` `15.75 -> 9.62 ms/s`; validated at `~0.44 ms/frame` across `322` boned units in a 3.1m live bot drop).
 - Safe `2.0s` per-hash self-healing `bone_prof` recheck in `replay\recorder.lua` (`Script.set_temp_count` isolated), unfreezing enemy legs that stood still during initial sampling.
+- `BC1/DXT1` terrain texture compression (`dxgi=71/72`, NumPy + pure-Python stdlib fallback) with full mipmaps enabled by default (`--terrain-format bc1|rgba8`, `--no-mips`), `--quality 1|2|3` presets (`1=3x3@1024` `6.0 MB` default, `2=3x3@2048` `24.0 MB`, `3=4x4@2048` `42.7 MB`), and a `> 500 MB` boot `DataGPU` warning in `builder\terrain_builder.py` and `builder\build_ingame_replay_pack.py` (6x terrain VRAM reduction from `36.0 MB` single-mip `RGBA8` to `6.0 MB` 11-mip `BC1`).
+- Opt-in `--strip-mip0` flag in `builder\build_ingame_replay_pack.py`: drops mip-0 on `>= 512 px` single-slice vanilla textures (verified live in Theater: `-554.75 MB` `.stream` `763 -> 208 MB` and `-24.00 MB` boot `DataGPU` across `402` trimmed textures, `OOB=0`).
+- Exit-code-preserving `pause` at the end of `build_replay.bat`, `deploy_loader.bat`, and `uninstall.bat` so double-clicked terminals remain open.
 
 ### Fixed
 - Stingray per-frame temp math pool overflow crashes at 380-400+ units in 4-player matches (added per-unit 1-arg `Script.temp_count` / `Script.set_temp_count` rewind in `replay\recorder.lua`, `replay\player\puppets.lua`, and `replay\player.lua`, plus split `start_tick_job` and `step_tick_job` onto separate frames).
@@ -24,6 +27,7 @@ All notable changes to **HD2ReplayMod** are documented in this file.
 - Batch-1 dead-unit bone read crash between `start_tick_job` and `step_tick_job` frames (always verify `Unit.alive` + `nsg >= max_node` in `step_tick_job` and guard `Unit.world_pose` in `step_discovery_sweep`).
 - `BIN2` root stride bug in `builder\replay_index.py` (`_iter_bin_tick_roots` advanced `+24` instead of `+18`, misaligning `uid=2` anchor in 4-player replays and causing float32 precision collapse / voxel corruption in Theater).
 - Immediate Theater playback C++ crash on 1-node static-physics props (`4669a2530c3ca4b7`, `matched=1/13`) passed to `World.link_unit` in `replay\player\puppets.lua` (tightened to `u.is_diver or matched >= 2`).
+- Visible 1-pixel multi-tile terrain seam lines caused by Stingray's `WRAP` sampler bleeding opposite edges at `u=0`/`1` (fixed via float16-exact `1/256` UV gutter sampling continuous neighbor terrain in `builder\terrain_builder.py`).
 
 ## [0.1.1-prealpha] - 2026-12-30
 

@@ -97,22 +97,213 @@ def write_png_rgba(path, w, h, rgba):
         f.write(png)
 
 
-def make_rgba8_texture_header(w, h, num_mips=1, dxgi=29):
-    """Build 340B Stingray RGBA8/SRGB texture header (all mips in DataGPU, arraySize=1)."""
+def make_texture_header(w, h, num_mips=1, dxgi=29):
+    """Build 340B Stingray DX10 texture header (DataGPU resident, arraySize=1)."""
     # Build a 340-byte DX10 DDS header with arraySize=1. Do not clone vanilla arraySize=2 headers.
     head = struct.pack("<III", 0, 0, 0xFFFFFFFF) + b"\x00" * 180
-    if num_mips > 1:
-        flags = 0x2100F   # DDSD_CAPS | HEIGHT | WIDTH | PITCH | PIXELFORMAT | MIPMAPCOUNT
-        caps = 0x401008   # DDSCAPS_TEXTURE | DDSCAPS_COMPLEX | DDSCAPS_MIPMAP
-    else:
-        flags = 0x100F
-        caps = 0x1000
-    dds = b"DDS " + struct.pack("<7I", 124, flags, h, w, w * 4, 0, num_mips) + b"\x00" * 44
+    is_bc = dxgi in (71, 72)
+    flags = (0x21000 if num_mips > 1 else 0x1000) | (0x7 if is_bc else 0xF)
+    caps = 0x401008 if num_mips > 1 else 0x1000
+    pitch = 0 if is_bc else w * 4
+    dds = b"DDS " + struct.pack("<7I", 124, flags, h, w, pitch, 0, num_mips) + b"\x00" * 44
     dds += struct.pack("<2I4s5I", 32, 4, b"DX10", 0, 0, 0, 0, 0)
     dds += struct.pack("<5I", caps, 0, 0, 0, 0)
     dds += struct.pack("<5I", dxgi, 3, 0, 1, 0)
     assert len(head) + len(dds) == 340
     return head + dds
+
+
+def make_rgba8_texture_header(w, h, num_mips=1, dxgi=29):
+    """Backward-compatible wrapper for make_texture_header."""
+    return make_texture_header(w, h, num_mips=num_mips, dxgi=dxgi)
+
+
+def _resolve_terrain_tex_format(color_space, tex_format):
+    """Return (dxgi, encode_srgb) for supported terrain color spaces and formats."""
+    if tex_format not in ("bc1", "rgba8"):
+        raise ValueError(f"Unsupported terrain texture format: {tex_format}")
+    encode_srgb = color_space != "linear"
+    if tex_format == "bc1":
+        dxgi = 72 if color_space == "srgb" else 71
+    else:
+        dxgi = 29 if color_space == "srgb" else 28
+    return dxgi, encode_srgb
+
+
+def _encode_bc1_np(rgba, w, h):
+    """Vectorized opaque 4-color BC1/DXT1 encoder for RGBA8 inputs."""
+    arr = rgba if (isinstance(rgba, np.ndarray) and rgba.ndim == 3) else np.frombuffer(rgba, dtype=np.uint8).reshape(h, w, 4)
+    rgb = arr[..., :3]
+    pad_w = (w + 3) & ~3
+    pad_h = (h + 3) & ~3
+    if pad_w != w or pad_h != h:
+        padded = np.empty((pad_h, pad_w, 3), dtype=np.uint8)
+        padded[:h, :w] = rgb
+        if pad_w > w:
+            padded[:h, w:] = rgb[:, w - 1:w]
+        if pad_h > h:
+            padded[h:, :] = padded[h - 1:h, :]
+        rgb = padded
+
+    blk = rgb.reshape(pad_h // 4, 4, pad_w // 4, 4, 3).transpose(0, 2, 1, 3, 4).reshape(-1, 16, 3).astype(np.int32)
+    min_rgb = blk.min(axis=1)
+    max_rgb = blk.max(axis=1)
+    inset = (max_rgb - min_rgb) >> 4
+    c_max = max_rgb - inset
+    c_min = min_rgb + inset
+
+    c0 = ((c_max[:, 0] >> 3) << 11) | ((c_max[:, 1] >> 2) << 5) | (c_max[:, 2] >> 3)
+    c1 = ((c_min[:, 0] >> 3) << 11) | ((c_min[:, 1] >> 2) << 5) | (c_min[:, 2] >> 3)
+
+    # Force 4-color opaque BC1 mode (c0 > c1) on non-flat blocks.
+    swap = c0 < c1
+    if swap.any():
+        c0_s = c0[swap].copy()
+        c0[swap] = c1[swap]
+        c1[swap] = c0_s
+
+    def _expand565(c):
+        r5 = (c >> 11) & 0x1F
+        g6 = (c >> 5) & 0x3F
+        b5 = c & 0x1F
+        return np.stack(((r5 << 3) | (r5 >> 2), (g6 << 2) | (g6 >> 4), (b5 << 3) | (b5 >> 2)), axis=1)
+
+    p0 = _expand565(c0)
+    p1 = _expand565(c1)
+    p2 = (2 * p0 + p1 + 1) // 3
+    p3 = (p0 + 2 * p1 + 1) // 3
+
+    best_d = np.sum((blk - p0[:, None, :]) ** 2, axis=2)
+    best_idx = np.zeros((blk.shape[0], 16), dtype=np.uint32)
+    for k, pk in ((1, p1), (2, p2), (3, p3)):
+        dk = np.sum((blk - pk[:, None, :]) ** 2, axis=2)
+        better = dk < best_d
+        if better.any():
+            best_d[better] = dk[better]
+            best_idx[better] = k
+
+    bits = np.zeros(blk.shape[0], dtype=np.uint32)
+    for i in range(16):
+        bits |= best_idx[:, i] << (2 * i)
+    # Index 3 maps to alpha in 3-color mode when c0 == c1, so clamp flat blocks to index 0.
+    bits[c0 == c1] = 0
+
+    out = np.empty(blk.shape[0], dtype=[("c0", "<u2"), ("c1", "<u2"), ("bits", "<u4")])
+    out["c0"] = c0.astype("<u2")
+    out["c1"] = c1.astype("<u2")
+    out["bits"] = bits.astype("<u4")
+    return out.tobytes()
+
+
+def _encode_bc1_py(rgba, w, h):
+    """Pure-Python opaque 4-color BC1/DXT1 encoder for RGBA8 bytes."""
+    pad_w = (w + 3) & ~3
+    pad_h = (h + 3) & ~3
+    out = bytearray((pad_w // 4) * (pad_h // 4) * 8)
+    out_i = 0
+    row_stride = w * 4
+    max_x = w - 1
+    max_y = h - 1
+    blk = [None] * 16
+
+    for by in range(0, pad_h, 4):
+        for bx in range(0, pad_w, 4):
+            min_r = min_g = min_b = 255
+            max_r = max_g = max_b = 0
+            pi = 0
+            for dy in range(4):
+                sy = by + dy
+                if sy > max_y:
+                    sy = max_y
+                row_off = sy * row_stride
+                for dx in range(4):
+                    sx = bx + dx
+                    if sx > max_x:
+                        sx = max_x
+                    off = row_off + sx * 4
+                    r = rgba[off]
+                    g = rgba[off + 1]
+                    b = rgba[off + 2]
+                    blk[pi] = (r, g, b)
+                    pi += 1
+                    if r < min_r: min_r = r
+                    if r > max_r: max_r = r
+                    if g < min_g: min_g = g
+                    if g > max_g: max_g = g
+                    if b < min_b: min_b = b
+                    if b > max_b: max_b = b
+
+            ir = (max_r - min_r) >> 4
+            ig = (max_g - min_g) >> 4
+            ib = (max_b - min_b) >> 4
+            c0_r = max_r - ir
+            c0_g = max_g - ig
+            c0_b = max_b - ib
+            c1_r = min_r + ir
+            c1_g = min_g + ig
+            c1_b = min_b + ib
+
+            c0 = ((c0_r >> 3) << 11) | ((c0_g >> 2) << 5) | (c0_b >> 3)
+            c1 = ((c1_r >> 3) << 11) | ((c1_g >> 2) << 5) | (c1_b >> 3)
+            if c0 < c1:
+                c0, c1 = c1, c0
+
+            if c0 == c1:
+                struct.pack_into("<HHI", out, out_i, c0, c1, 0)
+                out_i += 8
+                continue
+
+            r0 = ((c0 >> 11) & 0x1F) << 3
+            r0 |= r0 >> 5
+            g0 = ((c0 >> 5) & 0x3F) << 2
+            g0 |= g0 >> 6
+            b0 = (c0 & 0x1F) << 3
+            b0 |= b0 >> 5
+
+            r1 = ((c1 >> 11) & 0x1F) << 3
+            r1 |= r1 >> 5
+            g1 = ((c1 >> 5) & 0x3F) << 2
+            g1 |= g1 >> 6
+            b1 = (c1 & 0x1F) << 3
+            b1 |= b1 >> 5
+
+            pal = (
+                (r0, g0, b0),
+                (r1, g1, b1),
+                ((2 * r0 + r1 + 1) // 3, (2 * g0 + g1 + 1) // 3, (2 * b0 + b1 + 1) // 3),
+                ((r0 + 2 * r1 + 1) // 3, (g0 + 2 * g1 + 1) // 3, (b0 + 2 * b1 + 1) // 3),
+            )
+
+            bits = 0
+            for i in range(16):
+                r, g, b = blk[i]
+                best_k = 0
+                dr = r - r0
+                dg = g - g0
+                db = b - b0
+                best_d = dr * dr + dg * dg + db * db
+                for k in range(1, 4):
+                    pr, pg, pb = pal[k]
+                    dr = r - pr
+                    dg = g - pg
+                    db = b - pb
+                    d = dr * dr + dg * dg + db * db
+                    if d < best_d:
+                        best_d = d
+                        best_k = k
+                bits |= best_k << (2 * i)
+
+            struct.pack_into("<HHI", out, out_i, c0, c1, bits)
+            out_i += 8
+    return bytes(out)
+
+
+def encode_bc1(rgba, w, h):
+    """Compress RGBA8 image bytes or array into BC1/DXT1 4x4 blocks."""
+    if _use_np():
+        return _encode_bc1_np(rgba, w, h)
+    raw = rgba.tobytes() if hasattr(rgba, "tobytes") else rgba
+    return _encode_bc1_py(raw, w, h)
 
 
 def _destride_rows(arr_flat, w, h, channels):
@@ -671,20 +862,41 @@ def _downsample_rgba_2x2(src, cur_w, cur_h):
     return dst, nw, nh
 
 
+def _tile_cull_and_axes(tex_size, x_min, x_max, y_min, y_max, uv_pad):
+    """Compute shot frustum cull bounds and per-texel world axis coordinates."""
+    if uv_pad > 0.0:
+        uv_span = 1.0 - 2.0 * uv_pad
+        pad_ratio = uv_pad / uv_span
+        margin_x = (x_max - x_min) * pad_ratio
+        margin_y = (y_max - y_min) * pad_ratio
+        cull = (x_min - margin_x, x_max + margin_x, y_min - margin_y, y_max + margin_y)
+        step_x = (x_max - x_min) / (tex_size * uv_span)
+        step_y = (y_max - y_min) / (tex_size * uv_span)
+        x_start = x_min + ((0.5 / tex_size) - uv_pad) / uv_span * (x_max - x_min)
+        y_start = y_max - ((0.5 / tex_size) - uv_pad) / uv_span * (y_max - y_min)
+        return cull, x_start, step_x, y_start, step_y
+    cull = (x_min, x_max, y_min, y_max)
+    step_x = (x_max - x_min) / (tex_size - 1)
+    step_y = (y_max - y_min) / (tex_size - 1)
+    return cull, x_min, step_x, y_max, step_y
+
+
 def _build_terrain_rgba_bounds_np(
     tex_size, x_min, x_max, y_min, y_max, radius, z_grid, grid_n, color_entries,
-    z_ocean=None, color_space="linear", use_mips=False, cx=0.0, cy=0.0
+    z_ocean=None, color_space="linear", use_mips=True, tex_format="bc1",
+    uv_pad=0.0, cx=0.0, cy=0.0
 ):
     z2 = np.asarray(z_grid, dtype=np.float64).reshape(grid_n, grid_n)
-    inv_span_x = (x_max - x_min) / (tex_size - 1)
-    inv_span_y = (y_max - y_min) / (tex_size - 1)
     gm1 = grid_n - 1
     grid_scale = gm1 / (2.0 * radius)
     ox = cx - radius
     oy = cy - radius
 
-    wx_1d = x_min + np.arange(tex_size, dtype=np.float64) * inv_span_x
-    wy_1d = y_max - np.arange(tex_size, dtype=np.float64) * inv_span_y
+    (cx_min, cx_max, cy_min, cy_max), x_start, step_x, y_start, step_y = _tile_cull_and_axes(
+        tex_size, x_min, x_max, y_min, y_max, uv_pad
+    )
+    wx_1d = x_start + np.arange(tex_size, dtype=np.float64) * step_x
+    wy_1d = y_start - np.arange(tex_size, dtype=np.float64) * step_y
 
     fx_g = (wx_1d - ox) * grid_scale
     gx0 = np.clip(np.floor(fx_g).astype(np.int32), 0, gm1)
@@ -708,7 +920,7 @@ def _build_terrain_rgba_bounds_np(
         max_d = max(100.0, az - (shot["drz"] - 250.0))
         hx = max_d * tan_x + 25.0
         hy = max_d * tan_y + 25.0
-        if ax + hx < x_min or ax - hx > x_max or ay + hy < y_min or ay - hy > y_max:
+        if ax + hx < cx_min or ax - hx > cx_max or ay + hy < cy_min or ay - hy > cy_max:
             continue
         d2d = depth if (isinstance(depth, np.ndarray) and depth.ndim == 2) else np.asarray(depth, dtype=np.float32).reshape(h, w)
         gb3d = gb0 if (isinstance(gb0, np.ndarray) and gb0.ndim == 3) else np.frombuffer(gb0, dtype=np.uint8).reshape(h, w, 4)
@@ -804,31 +1016,22 @@ def _build_terrain_rgba_bounds_np(
     top_rgba = np.empty((tex_size, tex_size, 4), dtype=np.uint8)
     top_rgba[..., :3] = rgb.reshape(tex_size, tex_size, 3)
     top_rgba[..., 3] = 255
-    preview_srgb = SRGB_LUT_NP[top_rgba].tobytes()
+    preview_arr = SRGB_LUT_NP[top_rgba]
+    preview_srgb = preview_arr.tobytes()
 
-    if color_space == "linear":
-        dxgi = 28
-        encode_srgb = False
-    elif color_space == "raw_srgb28":
-        dxgi = 28
-        encode_srgb = True
-    else:
-        dxgi = 29
-        encode_srgb = True
+    dxgi, encode_srgb = _resolve_terrain_tex_format(color_space, tex_format)
 
     num_mips = (int(math.log2(tex_size)) + 1) if use_mips else 1
     gpu_mips = bytearray()
     cur_arr = top_rgba
     for level in range(num_mips):
+        ch, cw = cur_arr.shape[:2]
         if encode_srgb:
-            if level == 0:
-                gpu_mips.extend(preview_srgb)
-            else:
-                gpu_mips.extend(SRGB_LUT_NP[cur_arr].tobytes())
+            mip_arr = preview_arr if level == 0 else SRGB_LUT_NP[cur_arr]
         else:
-            gpu_mips.extend(cur_arr.tobytes())
+            mip_arr = cur_arr
+        gpu_mips.extend(_encode_bc1_np(mip_arr, cw, ch) if tex_format == "bc1" else mip_arr.tobytes())
         if level + 1 < num_mips:
-            ch, cw = cur_arr.shape[:2]
             if cw == 1 or ch == 1:
                 nw = max(1, cw >> 1)
                 nh = max(1, ch >> 1)
@@ -849,20 +1052,23 @@ def _build_terrain_rgba_bounds_np(
 
 def build_terrain_rgba_bounds(
     tex_size, x_min, x_max, y_min, y_max, radius, z_grid, grid_n, color_entries,
-    z_ocean=None, color_space="linear", use_mips=False, cx=0.0, cy=0.0
+    z_ocean=None, color_space="linear", use_mips=True, tex_format="bc1",
+    uv_pad=0.0, cx=0.0, cy=0.0
 ):
-    """Sample gbuffer0 linear BGRA into RGBA8 buffer for world rectangle [x_min..x_max, y_min..y_max].
+    """Sample gbuffer0 linear BGRA into RGBA8/BC1 buffer for world rectangle [x_min..x_max, y_min..y_max].
 
     Row 0 = North (wy = y_max, v=0); Row tex_size-1 = South (wy = y_min, v=1).
     """
     if _use_np():
         return _build_terrain_rgba_bounds_np(
             tex_size, x_min, x_max, y_min, y_max, radius, z_grid, grid_n, color_entries,
-            z_ocean=z_ocean, color_space=color_space, use_mips=use_mips, cx=cx, cy=cy,
+            z_ocean=z_ocean, color_space=color_space, use_mips=use_mips, tex_format=tex_format,
+            uv_pad=uv_pad, cx=cx, cy=cy,
         )
     top_linear = bytearray(tex_size * tex_size * 4)
-    inv_span_x = (x_max - x_min) / (tex_size - 1)
-    inv_span_y = (y_max - y_min) / (tex_size - 1)
+    (cx_min, cx_max, cy_min, cy_max), x_start, step_x, y_start, step_y = _tile_cull_and_axes(
+        tex_size, x_min, x_max, y_min, y_max, uv_pad
+    )
     gm1 = grid_n - 1
     grid_scale = gm1 / (2.0 * radius)
     ox = cx - radius
@@ -874,7 +1080,7 @@ def build_terrain_rgba_bounds(
         max_d = max(100.0, az - (shot["drz"] - 250.0))
         hx = max_d * tan_x + 25.0
         hy = max_d * tan_y + 25.0
-        if ax + hx < x_min or ax - hx > x_max or ay + hy < y_min or ay - hy > y_max:
+        if ax + hx < cx_min or ax - hx > cx_max or ay + hy < cy_min or ay - hy > cy_max:
             continue
         prep_entries.append((
             ax, ay, az,
@@ -887,7 +1093,7 @@ def build_terrain_rgba_bounds(
     z_oc_thresh = (z_ocean + 0.30) if z_ocean is not None else None
     oi = 0
     for ty in range(tex_size):
-        wy = y_max - ty * inv_span_y
+        wy = y_start - ty * step_y
         fy_g = (wy - oy) * grid_scale
         gy0 = int(fy_g)
         if gy0 < 0:
@@ -904,7 +1110,7 @@ def build_terrain_rgba_bounds(
         r1 = gy1 * grid_n
 
         for tx in range(tex_size):
-            wx = x_min + tx * inv_span_x
+            wx = x_start + tx * step_x
             fx_g = (wx - ox) * grid_scale
             gx0 = int(fx_g)
             if gx0 < 0:
@@ -1035,15 +1241,7 @@ def build_terrain_rgba_bounds(
     lut = SRGB_LUT
     preview_srgb = bytes(map(lut.__getitem__, top_linear))
 
-    if color_space == "linear":
-        dxgi = 28
-        encode_srgb = False
-    elif color_space == "raw_srgb28":
-        dxgi = 28
-        encode_srgb = True
-    else:
-        dxgi = 29
-        encode_srgb = True
+    dxgi, encode_srgb = _resolve_terrain_tex_format(color_space, tex_format)
 
     num_mips = (int(math.log2(tex_size)) + 1) if use_mips else 1
     gpu_mips = bytearray()
@@ -1052,12 +1250,10 @@ def build_terrain_rgba_bounds(
     cur_h = tex_size
     for level in range(num_mips):
         if encode_srgb:
-            if level == 0:
-                gpu_mips.extend(preview_srgb)
-            else:
-                gpu_mips.extend(map(lut.__getitem__, cur_buf))
+            mip_bytes = preview_srgb if level == 0 else bytes(map(lut.__getitem__, cur_buf))
         else:
-            gpu_mips.extend(cur_buf)
+            mip_bytes = bytes(cur_buf)
+        gpu_mips.extend(_encode_bc1_py(mip_bytes, cur_w, cur_h) if tex_format == "bc1" else mip_bytes)
         if level + 1 < num_mips:
             cur_buf, cur_w, cur_h = _downsample_rgba_2x2(cur_buf, cur_w, cur_h)
 
@@ -1084,11 +1280,11 @@ def patch_plane_primitive(dd, vbuf, ibuf, min_x, min_y, min_z, max_x, max_y, max
     return (bytes(ba), b"", g_data)
 
 
-def build_terrain_rgba(tex_size, radius, z_grid, grid_n, color_entries, z_ocean=None, color_space="linear", use_mips=False):
+def build_terrain_rgba(tex_size, radius, z_grid, grid_n, color_entries, z_ocean=None, color_space="linear", use_mips=True, tex_format="bc1"):
     return build_terrain_rgba_bounds(
         tex_size, -radius, radius, -radius, radius, radius,
         z_grid, grid_n, color_entries, z_ocean=z_ocean,
-        color_space=color_space, use_mips=use_mips,
+        color_space=color_space, use_mips=use_mips, tex_format=tex_format,
     )
 
 
@@ -1265,8 +1461,8 @@ def build_tile_index_buffer(tile_grid):
 
 def build_custom_terrain_tiles(
     dd, bare_shot, mesh_z_grid, tiles, tile_grid, radius, tile_tex_size, color_entries,
-    source_tag, z_ocean=None, color_space="linear", use_mips=False, color_z_grid=None,
-    cx=0.0, cy=0.0
+    source_tag, z_ocean=None, color_space="linear", use_mips=True, tex_format="bc1",
+    color_z_grid=None, cx=0.0, cy=0.0
 ):
     """Build seamless tiles x tiles terrain units, materials, and textures."""
     if color_z_grid is None:
@@ -1292,10 +1488,13 @@ def build_custom_terrain_tiles(
     preview_srgb = bytearray(tiles * tile_tex_size * tiles * tile_tex_size * 4) if (tiles > 1 and not _use_np()) else None
     preview_arr = np.empty((tiles * tile_tex_size, tiles * tile_tex_size, 4), dtype=np.uint8) if (tiles > 1 and _use_np()) else None
     single_preview = None
+    # Inset multi-tile UVs by 1/256 (exact in float16) so WRAP samplers read neighbor pixels, not opposite edges.
+    uv_pad = (1.0 / 256.0) if tiles > 1 else 0.0
+    uv_span = 1.0 - 2.0 * uv_pad
     use_np_mesh = _use_np() and isinstance(positions, np.ndarray)
     if use_np_mesh:
-        u_1d = (np.arange(tile_grid, dtype=np.float64) / (tile_grid - 1)).astype("<f2")[None, :]
-        v_1d = (1.0 - np.arange(tile_grid, dtype=np.float64) / (tile_grid - 1)).astype("<f2")[:, None]
+        u_1d = (uv_pad + uv_span * (np.arange(tile_grid, dtype=np.float64) / (tile_grid - 1))).astype("<f2")[None, :]
+        v_1d = ((1.0 - uv_pad) - uv_span * (np.arange(tile_grid, dtype=np.float64) / (tile_grid - 1))).astype("<f2")[:, None]
         u_2d = np.broadcast_to(u_1d, (tile_grid, tile_grid))
         v_2d = np.broadcast_to(v_1d, (tile_grid, tile_grid))
 
@@ -1344,13 +1543,13 @@ def build_custom_terrain_tiles(
                 max_r2 = 0.0
                 vo_pos = 0
                 for ly in range(tile_grid):
-                    v = 1.0 - (ly / (tile_grid - 1))
+                    v = (1.0 - uv_pad) - uv_span * (ly / (tile_grid - 1))
                     row = (iy0 + ly) * full_n
                     for lx in range(tile_grid):
                         fi = row + (ix0 + lx)
                         wx, wy, wz = positions[fi]
                         pn = packed_nrms[fi]
-                        u = lx / (tile_grid - 1)
+                        u = uv_pad + uv_span * (lx / (tile_grid - 1))
                         struct.pack_into("<3fI4e", vbuf, vo_pos, wx, wy, wz, pn, u, v, u, v)
                         vo_pos += 24
                         if wx < min_x: min_x = wx
@@ -1376,10 +1575,11 @@ def build_custom_terrain_tiles(
             tex_gpu, num_mips, dxgi, tile_prev = build_terrain_rgba_bounds(
                 tile_tex_size, x_min, x_max, y_min, y_max, radius,
                 color_z_grid, full_n, color_entries,
-                z_ocean=z_ocean, color_space=color_space, use_mips=use_mips, cx=cx, cy=cy,
+                z_ocean=z_ocean, color_space=color_space, use_mips=use_mips, tex_format=tex_format,
+                uv_pad=uv_pad, cx=cx, cy=cy,
             )
             overrides[(tid, brp.TYPE_TEXTURE)] = (
-                make_rgba8_texture_header(tile_tex_size, tile_tex_size, num_mips=num_mips, dxgi=dxgi),
+                make_texture_header(tile_tex_size, tile_tex_size, num_mips=num_mips, dxgi=dxgi),
                 b"",
                 tex_gpu,
             )
@@ -1415,7 +1615,7 @@ def build_custom_terrain_tiles(
         "tiles": tiles, "tile_grid": tile_grid, "tile_tex_size": tile_tex_size,
         "tile_unit_ids": tile_unit_ids, "source": source_tag,
         "mesh_gpu": total_mesh_gpu, "tex_gpu": total_tex_gpu,
-        "mips": num_mips, "dxgi": dxgi,
+        "mips": num_mips, "dxgi": dxgi, "tex_format": tex_format,
     }
     if tiles == 1:
         prev_out = single_preview

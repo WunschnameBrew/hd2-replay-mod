@@ -33,6 +33,12 @@ BLOAT_STATIC_HASHES = {
 THEATER_LIGHT_SRC_ID = 0x6C86C7947576CAF8  # core/units/light_source (omni light unit)
 THEATER_LIGHT_UNIT_ID = brp.resource_hash("custom/hd2_theater_omni_light")
 
+QUALITY_PRESETS = {
+    1: (3, 1024),  # 3x3 tiles x 1024 (3072x3072 eff, ~6.0 MB BC1)
+    2: (3, 2048),  # 3x3 tiles x 2048 (6144x6144 eff, ~24.0 MB BC1)
+    3: (4, 2048),  # 4x4 tiles x 2048 (8192x8192 eff, ~42.7 MB BC1 + denser mesh)
+}
+
 
 def build_theater_light_override(dd):
     """Clone core/units/light_source as a wide bright Theater omni light."""
@@ -149,7 +155,85 @@ def build_hkik_replay_clones(dd, selected, zero_sm_units):
     return clone_overrides, aliases
 
 
-def write_patch_triad_safe(dd, selected_keys, out_base, zero_sm_units=None, overrides=None):
+def _dxgi_mip_bytes(dxgi, w, h):
+    """Return byte size of one 2D mip level for supported DXGI formats, or None."""
+    if dxgi in (71, 72, 80, 81):
+        return max(1, (w + 3) // 4) * max(1, (h + 3) // 4) * 8
+    if dxgi in (74, 75, 77, 78, 83, 84, 95, 96, 98, 99):
+        return max(1, (w + 3) // 4) * max(1, (h + 3) // 4) * 16
+    if dxgi in (28, 29, 87, 91):
+        return w * h * 4
+    return None
+
+
+def strip_texture_mip0(m_data, s_data, g_data, min_dim=512):
+    """Drop mip level 0 from >=min_dim single-slice vanilla textures to cut VRAM and stream size."""
+    if len(m_data) < 340 or m_data[192:196] != b"DDS " or m_data[276:280] != b"DX10":
+        return m_data, s_data, g_data, False
+    h, w = struct.unpack_from("<II", m_data, 204)
+    mips = struct.unpack_from("<I", m_data, 220)[0]
+    dxgi = struct.unpack_from("<I", m_data, 320)[0]
+    dim, _, arr = struct.unpack_from("<3I", m_data, 324)
+    if dim != 3 or arr != 1 or mips <= 1 or max(w, h) < min_dim:
+        return m_data, s_data, g_data, False
+
+    nw = max(1, w >> 1)
+    nh = max(1, h >> 1)
+    new_mips = mips - 1
+
+    if len(s_data) > 0:
+        is_streamed, base_gpu_mip = struct.unpack_from("<II", m_data, 4)
+        if is_streamed != 1 or base_gpu_mip < 2 or base_gpu_mip >= mips or mips > 15:
+            return m_data, s_data, g_data, False
+        entries = [struct.unpack_from("<III", m_data, 12 + k * 12) for k in range(mips)]
+        mip0_bytes = entries[1][0]
+        if (
+            entries[0][0] != 0
+            or entries[0][1] != len(s_data)
+            or mip0_bytes <= 0
+            or mip0_bytes >= len(s_data)
+            or entries[1][1] != len(s_data) - mip0_bytes
+            or entries[base_gpu_mip][1] != len(g_data)
+        ):
+            return m_data, s_data, g_data, False
+        ba = bytearray(m_data)
+        struct.pack_into("<I", ba, 8, base_gpu_mip - 1)
+        for k in range(new_mips):
+            off_k, rem_k, dims_k = entries[k + 1]
+            struct.pack_into("<III", ba, 12 + k * 12, off_k - mip0_bytes, rem_k, dims_k)
+        ba[12 + new_mips * 12:12 + mips * 12] = b"\x00" * 12
+        struct.pack_into("<II", ba, 204, nh, nw)
+        struct.pack_into("<I", ba, 220, new_mips)
+        if dxgi in (28, 29, 87, 91):
+            struct.pack_into("<I", ba, 212, nw * 4)
+        return bytes(ba), s_data[mip0_bytes:], g_data, True
+
+    if len(g_data) == 0 or struct.unpack_from("<I", m_data, 8)[0] != 0xFFFFFFFF:
+        return m_data, s_data, g_data, False
+    mip0_bytes = _dxgi_mip_bytes(dxgi, w, h)
+    if mip0_bytes is None or mip0_bytes <= 0 or mip0_bytes >= len(g_data):
+        return m_data, s_data, g_data, False
+    total = 0
+    cw, ch = w, h
+    for _ in range(mips):
+        sz = _dxgi_mip_bytes(dxgi, cw, ch)
+        if sz is None:
+            return m_data, s_data, g_data, False
+        total += sz
+        cw = max(1, cw >> 1)
+        ch = max(1, ch >> 1)
+    if total != len(g_data):
+        return m_data, s_data, g_data, False
+
+    ba = bytearray(m_data)
+    struct.pack_into("<II", ba, 204, nh, nw)
+    struct.pack_into("<I", ba, 220, new_mips)
+    if dxgi in (28, 29, 87, 91):
+        struct.pack_into("<I", ba, 212, nw * 4)
+    return bytes(ba), s_data, g_data[mip0_bytes:], True
+
+
+def write_patch_triad_safe(dd, selected_keys, out_base, zero_sm_units=None, overrides=None, strip_mip0=False, strip_stats=None):
     """Write patch_1 triad keeping zero-size stream/gpu offsets strictly in bounds."""
     by_type = {}
     for nid, tid in selected_keys:
@@ -192,6 +276,13 @@ def write_patch_triad_safe(dd, selected_keys, out_base, zero_sm_units=None, over
                     m_data = bytes(ba)
                 s_data = dd.read_res(nid, tid, 1)
                 g_data = dd.read_res(nid, tid, 2)
+                if strip_mip0 and tid == brp.TYPE_TEXTURE:
+                    old_ss, old_sg = len(s_data), len(g_data)
+                    m_data, s_data, g_data, stripped = strip_texture_mip0(m_data, s_data, g_data)
+                    if stripped and strip_stats is not None:
+                        strip_stats["count"] += 1
+                        strip_stats["saved_stream"] += old_ss - len(s_data)
+                        strip_stats["saved_gpu"] += old_sg - len(g_data)
 
             sm, ss, sg = len(m_data), len(s_data), len(g_data)
 
@@ -538,12 +629,15 @@ def main():
     ap.add_argument("--replay", default=None)
     ap.add_argument("--radius", type=float, default=680.0)
     ap.add_argument("--no-auto-bounds", action="store_true", help="Use full fixed --radius centered at (0,0) instead of auto-shrinking to played area")
+    ap.add_argument("--quality", type=int, choices=(1, 2, 3), default=1, help="Terrain quality preset: 1=3x3@1024 (default), 2=3x3@2048, 3=4x4@2048")
     ap.add_argument("--grid", type=int, default=255, help="Per-tile vertex grid size (2..255)")
-    ap.add_argument("--tiles", type=int, default=3, help="Terrain tile grid NxN (1..4, default 3 -> 763x763)")
-    ap.add_argument("--tile-tex-size", type=int, default=1024, help="Texture size per tile (256..2048, default 1024)")
+    ap.add_argument("--tiles", type=int, default=None, help="Terrain tile grid NxN (1..4, overrides --quality)")
+    ap.add_argument("--tile-tex-size", type=int, default=None, help="Texture size per tile (256..2048, overrides --quality)")
     ap.add_argument("--tex-size", type=int, default=None, help="Alias for --tile-tex-size")
     ap.add_argument("--color-space", choices=("linear", "srgb", "raw_srgb28"), default="linear")
-    ap.add_argument("--mips", action="store_true", help="Enable mipmap chain generation (experimental)")
+    ap.add_argument("--terrain-format", choices=("bc1", "rgba8"), default="bc1", help="Terrain texture format (default bc1)")
+    ap.add_argument("--mips", action="store_true", help="Enable mipmap chain generation (on by default)")
+    ap.add_argument("--no-mips", action="store_true", help="Disable mipmap chain generation")
     ap.add_argument("--z-offset", type=float, default=-0.18, help="Vertical terrain inset in meters (default -0.18)")
     ap.add_argument("--slope-inset", type=float, default=0.35, help="Extra steep-cliff inset factor (default 0.35)")
     ap.add_argument("--patch-index", type=int, default=None, help="Target patch_N index (default: 2 for --terrain-only, else 1)")
@@ -551,6 +645,7 @@ def main():
     ap.add_argument("--inspect-material", action="store_true", help="Print tb.BASE_MAT_ID texture/setting slots + mip prefix")
     ap.add_argument("--audit-gpu", action="store_true", help="Analyze duplicate meshes/textures and top GPU hogs without writing patch_N")
     ap.add_argument("--max-gpu-mb", type=float, default=0.0, help="Optional boot DataGPU cap in MB (0 = unlimited, default 0)")
+    ap.add_argument("--strip-mip0", action="store_true", help="Drop mip-0 on >=512px vanilla textures to shrink patch_1 VRAM and .stream size")
     ap.add_argument("--index-only", action="store_true", help="Only build the .hd2i stream index (no patch_N rebuild)")
     ap.add_argument("--add-enemies", action="store_true")
     ap.add_argument("--preview-png", default=None)
@@ -562,7 +657,12 @@ def main():
 
     t_build_start = time.perf_counter()
 
-    tile_tex_size = args.tex_size if args.tex_size is not None else args.tile_tex_size
+    preset_tiles, preset_tex_size = QUALITY_PRESETS[args.quality]
+    if args.tiles is None:
+        args.tiles = preset_tiles
+    tile_tex_size = args.tex_size if args.tex_size is not None else (
+        args.tile_tex_size if args.tile_tex_size is not None else preset_tex_size
+    )
     if not (2 <= args.grid <= 255):
         raise ValueError("--grid must be 2..255 (u16 index limit)")
     if not (1 <= args.tiles <= 4):
@@ -689,7 +789,8 @@ def main():
             overrides, tmeta, preview_srgb = tb.build_custom_terrain_tiles(
                 dd, bare_shot, mesh_z_grid, args.tiles, args.grid, tradius, tile_tex_size,
                 color_entries, f"{kind}_{bare_key}", z_ocean=z_ocean,
-                color_space=args.color_space, use_mips=args.mips, color_z_grid=raw_z_grid,
+                color_space=args.color_space, use_mips=(not args.no_mips),
+                tex_format=args.terrain_format, color_z_grid=raw_z_grid,
                 cx=tcx, cy=tcy,
             )
             if args.preview_png:
@@ -698,7 +799,7 @@ def main():
                 print(f"[+] Wrote preview PNG: {args.preview_png} ({pw}x{pw})")
             print(f"[*] Textured terrain: {args.tiles}x{args.tiles} tiles nv={tmeta['nv']} ni={tmeta['ni']} "
                   f"mesh_gpu={tmeta['mesh_gpu']/1024:.1f}KB tex={tile_tex_size}x{tile_tex_size}x{tmeta['mips']}mips/tile "
-                  f"({args.tiles*tile_tex_size}x{args.tiles*tile_tex_size} eff) dxgi={tmeta['dxgi']} "
+                  f"({args.tiles*tile_tex_size}x{args.tiles*tile_tex_size} eff) fmt={tmeta['tex_format']} dxgi={tmeta['dxgi']} "
                   f"tex_gpu={tmeta['tex_gpu']/1048576:.2f}MB z=[{tmeta['min_z']:.2f}, {tmeta['max_z']:.2f}] "
                   f"({time.perf_counter() - t_terrain0:.2f}s)")
 
@@ -806,9 +907,17 @@ def main():
             print(f"[+] Packing {len(selected)} resources into patch_{patch_idx} "
                   f"(terrain_only={args.terrain_only}, spawn_pkgs={spawn_pkg_hits}, "
                   f"statics={added_statics}/{len(statics)}, enemies={added_enemies}, hkik_clones={len(unit_aliases)})...")
+            strip_stats = {"count": 0, "saved_stream": 0, "saved_gpu": 0}
             nt, nf, main_sz, stream_sz, gpu_sz, ams, ags = write_patch_triad_safe(
-                dd, selected, out_base, zero_sm_units=None, overrides=overrides
+                dd, selected, out_base, zero_sm_units=None, overrides=overrides,
+                strip_mip0=args.strip_mip0, strip_stats=strip_stats,
             )
+            if args.strip_mip0:
+                print(
+                    f"[+] Mip-0 strip: {strip_stats['count']} vanilla textures trimmed "
+                    f"(-{strip_stats['saved_gpu']/1048576:.2f} MB GPU, "
+                    f"-{strip_stats['saved_stream']/1048576:.2f} MB Stream)"
+                )
             magic, a_nt, a_nf, oob, _, _, _ = audit_patch_triad(out_base)
             print(f"[+] Wrote {out_base}")
             print(f"[+] Audit PASS: magic={magic:#010x} types={a_nt} files={a_nf} OOB={oob}")
@@ -827,6 +936,12 @@ def main():
                     print(f"[+] Removed stale patch_2 override ({removed_p2} file(s)) so patch_1 terrain stays active")
             print(f"    Main   = {main_sz/1048576:.2f} MB (boot RAM ams={ams/1048576:.2f} MB)")
             print(f"    GPU    = {gpu_sz/1048576:.2f} MB (boot GPU ags={ags/1048576:.2f} MB)")
+            if gpu_sz > 500 * 1024 * 1024:
+                print(
+                    f"[!] WARNING: patch_{patch_idx} boot DataGPU is {gpu_sz/1048576:.1f} MB (>500 MB) "
+                    "and stays resident during normal gameplay. On 8 GB GPUs, use --max-gpu-mb 450 "
+                    "or run uninstall.bat before dropping into a live mission."
+                )
             print(f"    Stream = {stream_sz/1048576:.2f} MB")
             print(f"    Log    = {log_path}")
 

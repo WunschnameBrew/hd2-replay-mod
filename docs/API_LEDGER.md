@@ -46,6 +46,7 @@ Single source of truth for Stingray Lua 5.1 API behavior observed live in Helldi
 - `RenderBuffer.create_buffer()` (0-arg) - `CRASHES` (`ship_gpu_skip.txt`)
 - `ProceduralMesh.create()` (0-arg) and `ProceduralMesh.create(world)` - `CRASHES` (`ship_gpu_skip.txt`)
 - `Renderer.update_texture_base64('custom/...', 'AAAA')` - `CRASHES` C++ (`sideways_api_trace.txt`: `> renderer_update_tex_probe`)
+- `Renderer.save_captured_frame(path)` - `CRASHES` C++ (`stream_capture_probe.txt`: `> save_captured_frame`)
 - `LODObject` 1-arg `get_screen_size(lo)` / `set_static_select(lo, 0/-1)` on planet units (`sideways_api_trace.txt`: `> lod_object_probe` at `num_units=22024`) - `CRASHES` C++; use `Unit.set_unit_visibility(u, false)` instead.
 - `package.loadlib` on unsigned custom DLL - `FAILS` (`system error 577`)
 - `PluginManager.load_plugin` on custom DLL (`hd2_terrain_pluginw64_release.dll`) - `FAILS` (returned `nil`, no DllMain log)
@@ -239,8 +240,9 @@ Single source of truth for Stingray Lua 5.1 API behavior observed live in Helldi
 | `ProceduralMesh.set_batch_info` / `add_resource` | `UNTESTED` | Blocked on finding a working `ProceduralMesh.create` signature |
 | `Renderer.resource` | `WORKS (CAVEAT)` | Returns non-nil lightuserdata even for bogus names (`zz_nonexistent_rt_99999`, `yy_nonexistent_rt_88888`, `eq_dummy1=false`) and reused `PTR_2` across `"heightmap"`, `"bake_terrain_blending_normals"`, and `"gbuffer_depth"` (`cpp_terrain_probe.txt`, 14:39:06, 24ms, no crash). Cannot prove RT existence or read pixels from Lua. Calling `tostring()` on returned lightuserdata `CRASHES` C++ (`< rt_gbuffer_depth`). |
 | `Renderer.is_d3d12_supported` | `WORKS` | Returned `false` cleanly (`sideways_api_log.txt`) |
-| `Renderer.begin_stream_captures` / `end_stream_captures` | `WORKS` | Both 0-arg calls returned `ok=true, nil` (`sideways_api_log.txt`) |
+| `Renderer.begin_stream_captures` / `end_stream_captures` | `WORKS (NO-OP)` | Both 0-arg calls returned `ok=true, nil` (`sideways_api_log.txt`), but order-swapped A/B (`stream_capture_probe.txt`: `STR 12.0/5.0` vs `SYNC 5.0/5.0`) proved it does not eliminate `Application.save_render_target`'s initial GPU flush stall |
 | `Renderer.update_texture_base64` | `CRASHES` | Crashed C++ on `('custom/hd2_replay_terrain_color', 'AAAA')` (`sideways_api_trace.txt`: `> renderer_update_tex_probe`) |
+| `Renderer.save_captured_frame` | `CRASHES` | Crashed C++ on 1-arg DDS path (`stream_capture_probe.txt`: `> save_captured_frame`) |
 
 ### Math, Transforms & IDs
 | API | Status | Notes / Evidence |
